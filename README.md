@@ -74,17 +74,17 @@ Codex：首次双击 [`配置运行环境.bat`](配置运行环境.bat)，准备
 powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-codex-sessions.ps1
 ```
 
-Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Python。两者默认使用 WezTerm，同一正整数组号的会话在同一窗口内打开多个标签页，组号为 0 或留空时单独开窗。`+CLI` 在工作目录中额外打开一个命令行标签。已识别为打开的会话默认不勾选。Codex 恢复时加 `--no-daemon`，可用 `RESUME_PROXY` 显式指定代理。Codex 未配置代理时会探测本机 7890，端口不可用则保持直连。
+Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Python。两者默认使用 WezTerm，同一正整数组号的会话在同一窗口内打开多个标签页，组号为 0 或留空时单独开窗。`+CLI` 在工作目录中额外打开一个命令行标签。已识别为打开的会话显示「已打开」且默认不勾选：Claude 读取 `~/.claude/sessions` 中仍在运行的进程记录（含编辑器扩展里启动的会话），Codex 只能从进程命令行识别通过 `resume` 打开的会话。Codex 恢复时加 `--no-daemon`，可用 `RESUME_PROXY` 显式指定代理。Codex 未配置代理时会探测本机 7890，端口不可用则保持直连。
 
-Windows 选择窗口会先显示，优先读取近 3 天活动的会话，再在后台加载历史会话。加载期间可以操作和打开已显示的会话，界面底部会显示扫描进度。Codex 较早创建、最近才重新使用的会话会在扫描其所在目录后补充显示。Codex 的 `-List` 和 `-AutoSelect` 会先扫描全部会话。
+Windows 选择窗口会先显示，优先读取近 3 天活动的会话（按文件时间判断，较早创建、最近才重新使用的会话也在其中），再在后台加载历史会话。加载期间可以操作和打开已显示的会话，界面底部会显示扫描进度。Codex 的 `-List` 和 `-AutoSelect` 会先扫描全部会话。
 
-列表按日期分组，组内按最后活动时间倒序排列，最近活跃的在最上面。Claude 的「最后活动」取自会话文件里最后一条带 `timestamp` 的记录，而不是文件修改时间：Claude 会在文件末尾追加 `cost-state` 之类没有时间戳的记录，而且经常同时刷新多个会话的文件，只看修改时间会把排序带偏。
+列表按日期分组，组内按最后活动时间倒序排列，最近活跃的在最上面。Claude 的「最后活动」（各平台一致）取自会话文件里最后一条带 `timestamp` 的记录，而不是文件修改时间：Claude 会在文件末尾追加 `cost-state` 之类没有时间戳的记录，而且经常同时刷新多个会话的文件，只看修改时间会把排序带偏。
 
 每个 WezTerm 窗口单独启动一个 GUI 进程，窗口内的同组标签页仍然放在一起。Windows 默认会让同一 GUI 线程的多个窗口共享输入法上下文，分开进程可避免左右并排窗口相互覆盖候选框位置。旧启动器已经打开的窗口需保存工作后关闭，再双击对应的恢复入口。手动把标签页移到新窗口仍可能共用原进程。[Windows 输入法上下文文档](https://learn.microsoft.com/en-us/windows/win32/intl/input-context)
 
-WezTerm 是首次下载的外部依赖：仓库只保存安装脚本和配置，clone 不携带二进制。已验证的包下载约 **70.9 MB**、解压约 **201.8 MB**；共享缓存默认在 `%LOCALAPPDATA%\resume-claude-sessions\wezterm`，多个 clone 复用同一份安装。启动器也能识别 PATH 上足够新的 WezTerm。下载和安装由环境配置入口完成；恢复入口只使用已准备的终端，缺少时提示先配置，不自动下载或更新。
+WezTerm 是首次下载的外部依赖：仓库只保存安装脚本和配置，clone 不携带二进制。已验证的包下载约 **70.9 MB**、解压约 **201.8 MB**；共享缓存默认在 `%LOCALAPPDATA%\resume-claude-sessions\wezterm`，多个 clone 复用同一份安装。启动器也能识别 PATH 上足够新的 WezTerm。下载和安装由环境配置入口完成；恢复入口只使用已准备的终端，缺少时提示先配置，不自动下载或更新；完整的 SHA-256 缓存校验在配置入口和 `-CheckOnly` 时进行，恢复时只检查文件存在。
 
-本机已验证的版本为 `20261108-035604-458a100c`。由于旧正式版缺少已合并的 [Windows 输入法崩溃修复](https://github.com/wezterm/wezterm/pull/7529)，首次在线配置使用官方 nightly，并按上游当次 SHA-256 校验、按包摘要缓存实际版本。nightly 下载地址会更新，安装脚本读取同一来源的最新校验文件；已有安装保持锁定，不因重新 clone 而更新。
+[配置清单](config/wezterm.json) 记录的离线校验版本为 `20261108-035604-458a100c`；在线配置安装的是当次最新的 nightly。由于旧正式版缺少已合并的 [Windows 输入法崩溃修复](https://github.com/wezterm/wezterm/pull/7529)，首次在线配置使用官方 nightly，并按上游当次 SHA-256 校验、按包摘要缓存实际版本。nightly 下载地址会更新，安装脚本读取同一来源的最新校验文件；已有安装保持锁定，不因重新 clone 而更新。
 
 **中国境内网络也可尝试直连，并非强制使用国际代理。** 下载源是 GitHub Releases，具体可达性和速度取决于当前网络。默认先使用环境代理或可用的本机 7890，再尝试直连；也可明确指定方式：
 
@@ -377,11 +377,13 @@ python3 -m unittest discover -s tests    # Python 离线测试；Windows 启动�
 bash -n resume-sessions.sh resume-claude-sessions.sh resume-codex-sessions.sh scripts/*.sh
 ```
 
-Windows Codex 启动路径回归（拦截进程创建，不打开真实会话）：
+Windows 启动与扫描回归（拦截进程创建，不打开真实会话）。在 Windows 上运行完整 `discover` 时，依赖 bash 或 Unix socket 的用例会自动跳过：
 
 ```powershell
 python -B -m unittest discover -s tests -p test_codex_launcher_windows.py -v
 python -B -m unittest discover -s tests -p test_wezterm_setup.py -v
+python -B -m unittest discover -s tests -p test_codex_scan_windows.py -v
+python -B -m unittest discover -s tests -p test_claude_sessions_windows.py -v
 ```
 
 全部为离线测试：使用临时假 socket、假 CLI、假 `CODEX_HOME` 与源码断言，不会调用真实 Comate/Codex/Claude、不安装扩展、不打开或关闭窗口。源码断言会检查代码里不存在 `-r`、`--reuse-window`、reload 命令，以及任何操作已有终端的调用。

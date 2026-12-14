@@ -5,6 +5,69 @@ function Get-ResumeDateLabel([datetime]$Date) {
     return $Date.ToString('yyyy-MM-dd  dddd')
 }
 
+function Add-ResumeSession([hashtable]$ById, $Session) {
+    if ($null -ne $Session -and (-not $ById.ContainsKey($Session.Id) -or $Session.LastSeen -gt $ById[$Session.Id].LastSeen)) {
+        $ById[$Session.Id] = $Session
+    }
+}
+
+function Start-ResumeSessionScan {
+    # Commands are passed by name: a script block would run back on the busy WinForms runspace.
+    # $ScriptPath is dot-sourced in the worker and must define them.
+    param(
+        [string]$ScriptPath,
+        [string]$Root,
+        [string]$MissingMessage,
+        [string]$ReadCommand,
+        [hashtable]$ReadArguments = @{},
+        [string]$RunningCommand,
+        [hashtable]$RunningArguments = @{},
+        [string]$SkipPattern,
+        $Queue,
+        $Control
+    )
+    $worker = [powershell]::Create()
+    $body = {
+        param($ScriptPath, $Root, $MissingMessage, $ReadCommand, $ReadArguments, $RunningCommand, $RunningArguments, $SkipPattern, $Queue, $Control)
+        try {
+            . $ScriptPath
+            if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw $MissingMessage }
+            $running = @{}
+            if ($RunningCommand) { $running = & $RunningCommand @RunningArguments }
+            $cutoff = (Get-Date).AddDays(-3)
+            $byId = @{}
+            $older = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
+            $order = @{Expression='LastSeen'; Descending=$true}
+            # A session created long ago can be active again, so filter by file time rather than folder.
+            Get-ChildItem -LiteralPath $Root -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
+                if ($SkipPattern -and $_.FullName.Substring($Root.Length) -match $SkipPattern) { return }
+                if ($_.LastWriteTime -lt $cutoff) {
+                    $older.Add($_)
+                    return
+                }
+                Add-ResumeSession $byId (& $ReadCommand -File $_ @ReadArguments)
+            }
+            $Queue.Enqueue([pscustomobject]@{ Kind='recent'; RunningIds=$running; Sessions=@($byId.Values | Sort-Object $order, Id) })
+            foreach ($file in ($older | Sort-Object LastWriteTime -Descending)) {
+                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
+                Add-ResumeSession $byId (& $ReadCommand -File $file @ReadArguments)
+            }
+            $Queue.Enqueue([pscustomobject]@{ Kind='complete'; RunningIds=$running; Sessions=@($byId.Values | Sort-Object $order, Id) })
+        } catch [System.OperationCanceledException] {
+            # Closing the picker cancels further work.
+        } catch {
+            $Queue.Enqueue([pscustomobject]@{ Kind='error'; Message=$_.Exception.Message })
+        }
+    }
+    [void]$worker.AddScript($body.ToString())
+    foreach ($argument in @($ScriptPath, $Root, $MissingMessage, $ReadCommand, $ReadArguments, $RunningCommand, $RunningArguments, $SkipPattern, $Queue, $Control)) {
+        [void]$worker.AddArgument($argument)
+    }
+    $handle = $worker.BeginInvoke()
+    [pscustomobject]@{ PowerShell=$worker; Handle=$handle }
+}
+
 function Update-ResumePickerSessions($State, [object[]]$Sessions) {
     $grid = $State.Grid
     $previous = @{}
@@ -70,8 +133,7 @@ function Show-ResumeSessionPicker {
         [string]$Provider,
         [string]$TerminalHost,
         [object[]]$Sessions,
-        [hashtable]$RunningIds,
-        [switch]$BuildOnly,
+        [hashtable]$RunningIds = @{},
         [scriptblock]$StartScan,
         [string]$InitialCommand,
         [scriptblock]$ResolveCommand
@@ -218,7 +280,6 @@ function Show-ResumeSessionPicker {
             }
         })
     }
-    if ($BuildOnly) { return $form }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 200
     $timer.Add_Tick({
@@ -239,10 +300,10 @@ function Show-ResumeSessionPicker {
         $message = $state.Pending
         $state.Pending = $null
         [void]$grid.EndEdit()
+        if ($null -ne $message.RunningIds) { $state.RunningIds = $message.RunningIds }
         Update-ResumePickerSessions -State $state -Sessions $message.Sessions
         $count = $message.Sessions.Count
         $status.Text = switch ($message.Kind) {
-            'quick' { "已显示近期目录中的会话；正在后台扫描其他目录（$count 条）…" }
             'recent' { "近 3 天扫描完成；正在后台读取更早会话（$count 条）…" }
             'complete' { "扫描完成，共 $count 条会话。" }
         }

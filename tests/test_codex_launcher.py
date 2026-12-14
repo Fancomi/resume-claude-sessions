@@ -104,6 +104,8 @@ class CodexDiscoveryTests(unittest.TestCase):
         self.assertTrue(good.exists())
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class CodexLauncherPrintTests(unittest.TestCase):
     """Run the real Codex entry point against a fake CODEX_HOME and CLI."""
 

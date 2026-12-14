@@ -110,12 +110,11 @@ try {{
 }} finally {{ $worker.PowerShell.Dispose() }}
 """
         events = json.loads(self.run_powershell(source))
-        self.assertEqual([event["kind"] for event in events], ["quick", "recent", "complete"])
-        self.assertEqual(events[0]["ids"], [fresh])
-        self.assertEqual(set(events[1]["ids"]), {fresh, resumed})
-        self.assertEqual(set(events[2]["ids"]), {fresh, resumed, old})
-        self.assertEqual(len(events[2]["ids"]), 3)
-        self.assertNotIn("stale-work", events[2]["names"])
+        self.assertEqual([event["kind"] for event in events], ["recent", "complete"])
+        self.assertEqual(set(events[0]["ids"]), {fresh, resumed})
+        self.assertEqual(set(events[1]["ids"]), {fresh, resumed, old})
+        self.assertEqual(len(events[1]["ids"]), 3)
+        self.assertNotIn("stale-work", events[1]["names"])
 
     def test_picker_loads_in_background_and_keeps_user_choices(self):
         today = dt.datetime.now(dt.timezone.utc).date()

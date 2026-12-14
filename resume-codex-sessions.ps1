@@ -7,8 +7,7 @@ param(
     [switch]$List,
     [switch]$AutoSelect,
     [switch]$DryRun,
-    [switch]$IncludeSubagents,
-    [switch]$SkipPermissions
+    [switch]$IncludeSubagents
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,83 +59,21 @@ function Get-CodexSessionFile([System.IO.FileInfo]$File, [switch]$IncludeSubagen
     }
 }
 
-function Add-CodexScannedSession($ById, $File, [switch]$IncludeSubagents) {
-    $session = Get-CodexSessionFile -File $File -IncludeSubagents:$IncludeSubagents
-    if ($null -ne $session -and (-not $ById.ContainsKey($session.Id) -or $session.LastSeen -gt $ById[$session.Id].LastSeen)) {
-        $ById[$session.Id] = $session
-    }
-}
-
 function Get-CodexSessions([string]$SessionsRoot, [switch]$IncludeSubagents) {
     if (-not (Test-Path -LiteralPath $SessionsRoot -PathType Container)) {
         throw "Sessions directory not found: $SessionsRoot"
     }
     $byId = @{}
     Get-ChildItem -LiteralPath $SessionsRoot -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
-        Add-CodexScannedSession -ById $byId -File $_ -IncludeSubagents:$IncludeSubagents
+        Add-ResumeSession $byId (Get-CodexSessionFile -File $_ -IncludeSubagents:$IncludeSubagents)
     }
     $byId.Values | Sort-Object @{Expression='LastSeen'; Descending=$true}, Id
 }
 
 function Start-CodexSessionScan([string]$SessionsRoot, [bool]$IncludeSubagents, $Queue, $Control) {
-    # A separate runspace keeps disk access and JSON parsing off the WinForms thread.
-    $worker = [powershell]::Create()
-    $scriptPath = $PSCommandPath
-    $body = {
-        param($ScriptPath, $Root, $IncludeAgents, $Queue, $Control)
-        try {
-            . $ScriptPath
-            if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "Sessions directory not found: $Root" }
-            $byId = @{}
-            $seen = @{}
-            $older = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
-            $cutoff = (Get-Date).AddDays(-3)
-            $folders = @{}
-            # Codex normally stores rollouts under their creation date in UTC.
-            # Cover both local and UTC dates; older rollouts may still be active.
-            foreach ($base in @((Get-Date).Date, (Get-Date).ToUniversalTime().Date)) {
-                for ($day = 0; $day -le 3; $day++) {
-                    $date = $base.AddDays(-$day)
-                    $folder = Join-Path (Join-Path (Join-Path $Root $date.ToString('yyyy')) $date.ToString('MM')) $date.ToString('dd')
-                    $folders[$folder] = $true
-                }
-            }
-            foreach ($folder in $folders.Keys) {
-                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
-                Get-ChildItem -LiteralPath $folder -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
-                    if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                    if ($_.LastWriteTime -ge $cutoff) {
-                        $seen[$_.FullName] = $true
-                        Add-CodexScannedSession -ById $byId -File $_ -IncludeSubagents:$IncludeAgents
-                    }
-                }
-            }
-            $Queue.Enqueue([pscustomobject]@{ Kind='quick'; Sessions=@($byId.Values | Sort-Object @{Expression='LastSeen'; Descending=$true}, Id) })
-            # An old creation-date directory can contain a recently resumed session.
-            # Find those before reading the older files, regardless of folder layout.
-            Get-ChildItem -LiteralPath $Root -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                if ($seen.ContainsKey($_.FullName)) { return }
-                if ($_.LastWriteTime -ge $cutoff) {
-                    Add-CodexScannedSession -ById $byId -File $_ -IncludeSubagents:$IncludeAgents
-                } else { $older.Add($_) }
-            }
-            $Queue.Enqueue([pscustomobject]@{ Kind='recent'; Sessions=@($byId.Values | Sort-Object @{Expression='LastSeen'; Descending=$true}, Id) })
-            foreach ($file in $older) {
-                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                Add-CodexScannedSession -ById $byId -File $file -IncludeSubagents:$IncludeAgents
-            }
-            $Queue.Enqueue([pscustomobject]@{ Kind='complete'; Sessions=@($byId.Values | Sort-Object @{Expression='LastSeen'; Descending=$true}, Id) })
-        } catch [System.OperationCanceledException] {
-            # Closing the picker cancels further work.
-        } catch {
-            $Queue.Enqueue([pscustomobject]@{ Kind='error'; Message=$_.Exception.Message })
-        }
-    }
-    [void]$worker.AddScript($body.ToString()).AddArgument($scriptPath).AddArgument($SessionsRoot).AddArgument($IncludeSubagents).AddArgument($Queue).AddArgument($Control)
-    $handle = $worker.BeginInvoke()
-    return [pscustomobject]@{ PowerShell=$worker; Handle=$handle }
+    Start-ResumeSessionScan -ScriptPath $PSCommandPath -Root $SessionsRoot -MissingMessage "Sessions directory not found: $SessionsRoot" `
+        -ReadCommand 'Get-CodexSessionFile' -ReadArguments @{ IncludeSubagents=$IncludeSubagents } `
+        -RunningCommand 'Get-CodexRunningIds' -Queue $Queue -Control $Control
 }
 
 function Get-CodexRunningIds {
@@ -157,7 +94,6 @@ function New-CodexTabCommand($Session, [string]$Command, [string]$SessionHome, [
     if (-not $Cli) {
         $script += '& ' + (ConvertTo-ResumeLiteral $Command)
         if ($BypassPermissions) { $script += ' --dangerously-bypass-approvals-and-sandbox' }
-        else { $script += ' --sandbox danger-full-access --ask-for-approval never' }
         $script += ' resume ' + (ConvertTo-ResumeLiteral $Session.Id)
         $script += ' --no-daemon'
         $script += ' --cd ' + (ConvertTo-ResumeLiteral $Session.Cwd)
@@ -166,14 +102,14 @@ function New-CodexTabCommand($Session, [string]$Command, [string]$SessionHome, [
     [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
 }
 
-function Show-CodexSessionPicker([object[]]$Sessions, [hashtable]$RunningIds, [switch]$BuildOnly, [string]$SessionsRoot, [switch]$IncludeSubagents) {
+function Show-CodexSessionPicker([object[]]$Sessions, [hashtable]$RunningIds = @{}, [string]$SessionsRoot, [switch]$IncludeSubagents) {
     $scan = if ($SessionsRoot) {
         {
             param($queue, $control)
             Start-CodexSessionScan -SessionsRoot $SessionsRoot -IncludeSubagents ([bool]$IncludeSubagents) -Queue $queue -Control $control
         }
     }
-    Show-ResumeSessionPicker -Provider 'Codex' -TerminalHost $TerminalHost -Sessions $Sessions -RunningIds $RunningIds -BuildOnly:$BuildOnly -StartScan $scan
+    Show-ResumeSessionPicker -Provider 'Codex' -TerminalHost $TerminalHost -Sessions $Sessions -RunningIds $RunningIds -StartScan $scan
 }
 
 function Invoke-CodexResume {
@@ -193,11 +129,8 @@ function Invoke-CodexResume {
     if ($List) { ConvertTo-Json -InputObject $sessions -Depth 4; return }
     if ($automatic -and $sessions.Count -eq 0) { Write-Host "没有找到可恢复的 Codex 会话：$sessionsRoot"; return }
     # Unattended by default, matching the macOS/Linux launcher.
-    # RESUME_SKIP_PERMISSIONS=0 falls back to Codex's own defaults;
-    # -SkipPermissions is still accepted as an explicit opt-in.
-    $bypass = $true
-    if ($env:RESUME_SKIP_PERMISSIONS -eq '0') { $bypass = $false }
-    if ($SkipPermissions) { $bypass = $true }
+    # RESUME_SKIP_PERMISSIONS=0 falls back to Codex's own defaults.
+    $bypass = $env:RESUME_SKIP_PERMISSIONS -ne '0'
     $command = $CodexCommand
     if (-not $command) { $command = $env:RESUME_CODEX_CMD }
     if (-not $command) {
@@ -208,13 +141,13 @@ function Invoke-CodexResume {
         if ($preview) { $command = 'codex' }
         else { throw '找不到 Codex CLI。请安装 Codex CLI，或设置 RESUME_CODEX_CMD 为可执行文件路径。' }
     }
-    $runningIds = Get-CodexRunningIds
     if ($automatic) {
+        $runningIds = Get-CodexRunningIds
         $latestDate = $sessions[0].LastSeen.Date
         $chosen = @($sessions | Where-Object { $_.LastSeen.Date -eq $latestDate -and -not $runningIds.ContainsKey($_.Id) } | ForEach-Object {
             [pscustomobject]@{ Session=$_; Group='1'; Cli=$false }
         })
-    } else { $chosen = @(Show-CodexSessionPicker -Sessions $sessions -RunningIds $runningIds -SessionsRoot $sessionsRoot -IncludeSubagents:$includeAgents) }
+    } else { $chosen = @(Show-CodexSessionPicker -Sessions $sessions -SessionsRoot $sessionsRoot -IncludeSubagents:$includeAgents) }
     if ($chosen.Count -eq 0) { Write-Host '未选择任何会话。'; return }
     if ($preview) {
         foreach ($item in $chosen) {
@@ -228,7 +161,7 @@ function Invoke-CodexResume {
     Start-ResumeSessionWindows -Chosen $chosen -TerminalHost $TerminalHost -NewTabCommand {
         param($item, $cli)
         New-CodexTabCommand -Session $item.Session -Command $command -SessionHome $sessionHome -Cli:$cli -BypassPermissions:$bypass
-    } -StartWezTerm { param($groups) Start-CodexWezTerm -Groups $groups }
+    } -StartWezTerm { param($groups) Start-ResumeWezTerm -Groups $groups -Provider 'Codex' }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

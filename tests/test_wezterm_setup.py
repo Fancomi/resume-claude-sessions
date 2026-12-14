@@ -77,16 +77,42 @@ class WezTermSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         gui = Path(result.stdout.strip())
         gui.write_bytes(b"corrupted")
-        result = self.run_ps("Get-CachedWezTerm " + ps_literal(self.cache))
+        result = self.run_ps("Get-CachedWezTerm " + ps_literal(self.cache) + " -Verify")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("缓存校验失败", result.stderr)
+
+    def test_session_launch_lookup_skips_hashing(self):
+        result = self.install_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_ps(
+            "function Get-FileHash { throw 'Launch must not hash executables' }\n"
+            "Get-CachedWezTerm " + ps_literal(self.cache)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.strip().endswith("wezterm-gui.exe"))
+
+    def test_failed_download_leaves_no_temporary_files(self):
+        body = r"""
+function Get-ExistingWezTerm { return $null }
+function Get-WezTermDownloadRoutes { [pscustomobject]@{Name='direct';Proxy=''} }
+function Invoke-WezTermDownload {
+    param($Url,$Destination,$Route)
+    if ($Url.EndsWith('.sha256')) { [IO.File]::WriteAllText($Destination, ('0' * 64)) }
+    else { [IO.File]::WriteAllText($Destination, 'truncated download') }
+}
+"""
+        body += "Install-WezTermPortable -HomePath " + ps_literal(self.cache)
+        result = self.run_ps(body)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("无法下载 WezTerm", result.stderr)
+        self.assertEqual(list((self.cache / "archives").iterdir()), [])
 
     def test_session_start_requires_setup_instead_of_downloading(self):
         result = self.run_ps(
             "$env:RESUME_WEZTERM_HOME=" + ps_literal(self.cache) + "\n"
             "function Get-ExistingWezTerm { return $null }\n"
             "function Invoke-WezTermDownload { throw 'Must not download when restoring sessions' }\n"
-            "Start-CodexWezTerm -Groups @()"
+            "Start-ResumeWezTerm -Groups @() -Provider 'Codex'"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("配置运行环境.bat", result.stderr)
@@ -207,7 +233,7 @@ $groups = @(
     )}
 )
 $failure = $null
-try { Start-CodexWezTerm -Groups $groups }
+try { Start-ResumeWezTerm -Groups $groups -Provider 'Codex' }
 catch { $failure = $_.Exception.Message }
 $lastRun = $null
 $marker = Join-Path $env:RESUME_WEZTERM_HOME 'last-run.json'
@@ -243,8 +269,14 @@ ConvertTo-Json -InputObject @{launches=@($script:launches.ToArray()); last_run=$
                 self.cache = self.fixture / fault
                 result = self.launch_groups(fault=fault)
                 self.assertIsNotNone(result["failure"])
-                self.assertEqual(len(result["launches"]), 1)
+                self.assertEqual(len(result["launches"]), 2)
                 self.assertIsNone(result["last_run"])
+
+    def test_earlier_launch_failure_still_records_later_window(self):
+        result = self.launch_groups(fail_on=1)
+        self.assertIn("fixture failure", result["failure"])
+        self.assertEqual(len(result["launches"]), 2)
+        self.assertEqual([window["group"] for window in result["last_run"]["windows"]], ["single-two"])
 
     def test_later_launch_failure_preserves_record_of_first_window(self):
         result = self.launch_groups(fail_on=2)

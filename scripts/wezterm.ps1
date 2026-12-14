@@ -78,7 +78,7 @@ function Invoke-WezTermDownload([string]$Url, [string]$Destination, $Route) {
     if ($LASTEXITCODE -ne 0) { throw ('下载失败（退出码 ' + $LASTEXITCODE + '）') }
 }
 
-function Get-CachedWezTerm([string]$HomePath) {
+function Get-CachedWezTerm([string]$HomePath, [switch]$Verify) {
     $marker = Join-Path $HomePath 'current.json'
     if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return $null }
     $record = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -90,9 +90,11 @@ function Get-CachedWezTerm([string]$HomePath) {
     $app = Join-Path (Join-Path $HomePath ('runtime\' + $record.archive_sha256)) $record.extract_dir
     $gui = Join-Path $app 'wezterm-gui.exe'
     $cli = Join-Path $app 'wezterm.exe'
+    # Hashing both executables costs about a quarter second, so session launches skip it;
+    # setup and -CheckOnly verify the full cache.
     if (-not (Test-Path -LiteralPath $gui -PathType Leaf) -or -not (Test-Path -LiteralPath $cli -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $gui -Algorithm SHA256).Hash -ne $record.gui_sha256 -or
-        (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash -ne $record.cli_sha256) {
+        ($Verify -and ((Get-FileHash -LiteralPath $gui -Algorithm SHA256).Hash -ne $record.gui_sha256 -or
+        (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash -ne $record.cli_sha256))) {
         throw 'WezTerm 缓存校验失败。关闭该终端后，用配置入口和原始 ZIP 重新配置。'
     }
     return $gui
@@ -161,7 +163,7 @@ function Install-WezTermPortable([string]$HomePath, [string]$DownloadProxy, [swi
         Write-Host '正在校验并安装已验证的离线包。'
         return Install-WezTermArchive -ZipPath $archive -ExpectedHash $settings.tested.sha256 -HomePath $HomePath -Settings $settings
     }
-    $cached = Get-CachedWezTerm $HomePath
+    $cached = Get-CachedWezTerm $HomePath -Verify
     if ($cached) { Write-Host '复用已校验的 WezTerm 共享缓存。'; return $cached }
     $existing = Get-ExistingWezTerm $settings
     if ($existing) { Write-Host '复用本机已有的兼容 WezTerm。'; return $existing }
@@ -196,6 +198,8 @@ function Install-WezTermPortable([string]$HomePath, [string]$DownloadProxy, [swi
         } catch {
             $lastFailure = $_.Exception.Message
             Write-Host ($route.Name + ' 未完成：' + $lastFailure)
+        } finally {
+            Remove-Item -LiteralPath $partial, $checksumFile -Force -ErrorAction SilentlyContinue
         }
     }
     throw ('无法下载 WezTerm。请检查 GitHub Releases 连接、使用 -Proxy 指定代理，或导入离线 ZIP。最后错误：' + $lastFailure)
@@ -203,10 +207,6 @@ function Install-WezTermPortable([string]$HomePath, [string]$DownloadProxy, [swi
 
 function Start-WezTermGuiProcess([Diagnostics.ProcessStartInfo]$StartInfo) {
     [Diagnostics.Process]::Start($StartInfo)
-}
-
-function Start-CodexWezTerm($Groups) {
-    Start-ResumeWezTerm -Groups $Groups -Provider 'Codex'
 }
 
 function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex')][string]$Provider) {
@@ -220,7 +220,7 @@ function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex')][string]$P
     # Windows' default IME context is shared by windows on the same GUI thread.
     # Keep separate windows in separate processes so candidate positions cannot
     # overwrite one another; tabs belonging to one group still share a window.
-    $windows = @()
+    $launches = @()
     foreach ($group in $Groups) {
         $run = Join-Path $homePath ('runs\' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $run -Force | Out-Null
@@ -235,24 +235,39 @@ function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex')][string]$P
         $info.Arguments = '--config-file "' + $config + '" start --always-new-process --class Resume' + $Provider + 'WezTerm'
         foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID')) { $info.EnvironmentVariables.Remove($name) }
         $info.EnvironmentVariables['RESUME_WEZTERM_PLAN'] = $planPath
-        $process = Start-WezTermGuiProcess -StartInfo $info
-        $deadline = [DateTime]::UtcNow.AddSeconds(25)
+        $launches += [pscustomobject]@{ Group=$group; Report=$reportPath; Process=(Start-WezTermGuiProcess -StartInfo $info) }
+    }
+    # The processes start concurrently; confirm each one and record every window that opened,
+    # including a partial launch, before reporting the first failure.
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $windows = @()
+    $failure = $null
+    foreach ($launch in $launches) {
+        $group = $launch.Group
+        $process = $launch.Process
+        $reportPath = $launch.Report
         while (-not (Test-Path -LiteralPath $reportPath) -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Milliseconds 100
         }
-        if (-not (Test-Path -LiteralPath $reportPath)) {
-            $detail = if ($process.HasExited) { '退出码：' + $process.ExitCode } else { '等待超时' }
-            throw ('WezTerm 未确认标签页启动，' + $detail)
+        try {
+            if (-not (Test-Path -LiteralPath $reportPath)) {
+                $detail = if ($process.HasExited) { '退出码：' + $process.ExitCode } else { '等待超时' }
+                throw ('WezTerm 未确认标签页启动，' + $detail)
+            }
+            $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $report.ok) { throw ('WezTerm 启动失败：' + $report.error) }
+            if ($report.groups.Count -ne 1 -or $report.groups[0].name -ne $group.name) { throw 'WezTerm 窗口分组不匹配。' }
+            if ($report.groups[0].tab_count -ne $group.tabs.Count) { throw 'WezTerm 标签页数量不匹配。' }
+            $windows += [ordered]@{pid=$process.Id; report=$reportPath; group=$group.name}
+        } catch {
+            if ($null -eq $failure) { $failure = $_.Exception.Message }
         }
-        $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $report.ok) { throw ('WezTerm 启动失败：' + $report.error) }
-        if ($report.groups.Count -ne 1 -or $report.groups[0].name -ne $group.name) { throw 'WezTerm 窗口分组不匹配。' }
-        if ($report.groups[0].tab_count -ne $group.tabs.Count) { throw 'WezTerm 标签页数量不匹配。' }
-        $windows += [ordered]@{pid=$process.Id; report=$reportPath; group=$group.name}
-        # Record each confirmed window, including a partial launch if a later one fails.
+    }
+    if ($windows.Count) {
         [IO.File]::WriteAllText((Join-Path $homePath 'last-run.json'),
             (ConvertTo-Json -InputObject @{schema=2; windows=@($windows)} -Depth 5), [Text.UTF8Encoding]::new($false))
     }
+    if ($null -ne $failure) { throw $failure }
 }
 
 function ConvertTo-ResumeLiteral([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
@@ -321,7 +336,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         $homePath = Get-WezTermHome $CacheRoot
         if ($CheckOnly) {
-            $gui = Get-CachedWezTerm $homePath
+            $gui = Get-CachedWezTerm $homePath -Verify
             if (-not $gui) { $gui = Get-ExistingWezTerm (Get-WezTermSettings) }
             if (-not $gui) { throw 'WezTerm 尚未配置，请先运行“配置运行环境.bat”。' }
         } else {

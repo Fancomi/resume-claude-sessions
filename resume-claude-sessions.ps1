@@ -67,50 +67,28 @@ function Get-ClaudeSessionFile([System.IO.FileInfo]$File) {
 }
 
 function Start-ClaudeSessionScan([string]$ProjectsRoot, $Queue, $Control) {
-    $worker = [powershell]::Create()
-    $body = {
-        param($ScriptPath, $Root, $Queue, $Control)
-        try {
-            . $ScriptPath
-            if (-not (Test-Path -LiteralPath $Root -PathType Container)) { throw "找不到 Claude 会话目录：$Root" }
-            $cutoff = (Get-Date).AddDays(-3)
-            $older = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
-            $byId = @{}
-            # Claude stores logs by project, so prioritize by modification time.
-            Get-ChildItem -LiteralPath $Root -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                if ($_.FullName.Substring($Root.Length) -match '(?:^|[\\/])subagents[\\/]') { return }
-                if ($_.LastWriteTime -lt $cutoff) {
-                    $older.Add($_)
-                    return
-                }
-                $session = Get-ClaudeSessionFile $_
-                if ($null -ne $session -and (-not $byId.ContainsKey($session.Id) -or $session.LastSeen -gt $byId[$session.Id].LastSeen)) {
-                    $byId[$session.Id] = $session
-                }
-            }
-            $order = @{Expression='LastSeen'; Descending=$true}
-            $Queue.Enqueue([pscustomobject]@{ Kind='recent'; Sessions=@($byId.Values | Sort-Object $order, Id) })
-            foreach ($file in ($older | Sort-Object LastWriteTime -Descending)) {
-                if ($Control.Cancelled) { throw [System.OperationCanceledException]::new() }
-                if ($byId.ContainsKey($file.BaseName)) { continue }
-                $session = Get-ClaudeSessionFile $file
-                if ($null -ne $session) { $byId[$session.Id] = $session }
-            }
-            $Queue.Enqueue([pscustomobject]@{ Kind='complete'; Sessions=@($byId.Values | Sort-Object $order, Id) })
-        } catch [System.OperationCanceledException] {
-            # Closing the picker cancels further work.
-        } catch {
-            $Queue.Enqueue([pscustomobject]@{ Kind='error'; Message=$_.Exception.Message })
-        }
-    }
-    [void]$worker.AddScript($body.ToString()).AddArgument($PSCommandPath).AddArgument($ProjectsRoot).AddArgument($Queue).AddArgument($Control)
-    $handle = $worker.BeginInvoke()
-    [pscustomobject]@{ PowerShell=$worker; Handle=$handle }
+    Start-ResumeSessionScan -ScriptPath $PSCommandPath -Root $ProjectsRoot -MissingMessage "找不到 Claude 会话目录：$ProjectsRoot" `
+        -ReadCommand 'Get-ClaudeSessionFile' -RunningCommand 'Get-ClaudeRunningIds' `
+        -RunningArguments @{ SessionsRoot=(Join-Path (Split-Path -Parent $ProjectsRoot) 'sessions') } `
+        -SkipPattern '(?:^|[\\/])subagents[\\/]' -Queue $Queue -Control $Control
 }
 
-function Get-ClaudeRunningIds {
+function Get-ClaudeRunningIds([string]$SessionsRoot) {
     $ids = @{}
+    # Claude Code records each live process as sessions\<pid>.json, including sessions started
+    # without --resume (for example from an editor extension). A file left behind by a crash can
+    # name a reused PID, so the recorded start time must match the process.
+    if ($SessionsRoot) {
+        Get-ChildItem -LiteralPath $SessionsRoot -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $record = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($record.sessionId -isnot [string] -or -not $record.sessionId) { return }
+                $process = Get-Process -Id ([int]$record.pid) -ErrorAction Stop
+                if ($null -ne $record.procStart -and $process.StartTime.ToFileTimeUtc().ToString() -ne [string]$record.procStart) { return }
+                $ids[$record.sessionId] = $true
+            } catch { }
+        }
+    }
     try {
         Get-CimInstance Win32_Process -Filter "Name = 'claude.exe' OR Name = 'node.exe'" -ErrorAction Stop | ForEach-Object {
             if ($_.Name -eq 'node.exe' -and $_.CommandLine -notmatch '@anthropic-ai[\\/]claude-code[\\/]') { return }
@@ -162,7 +140,7 @@ function Invoke-ClaudeResume {
     $projectsRoot = $env:RESUME_PROJECTS_ROOT
     if (-not $projectsRoot) { $projectsRoot = Join-Path $env:USERPROFILE '.claude\projects' }
     $projectsRoot = [IO.Path]::GetFullPath($projectsRoot)
-    $chosen = @(Show-ResumeSessionPicker -Provider 'Claude Code' -TerminalHost $TerminalHost -Sessions @() -RunningIds (Get-ClaudeRunningIds) -StartScan {
+    $chosen = @(Show-ResumeSessionPicker -Provider 'Claude Code' -TerminalHost $TerminalHost -Sessions @() -StartScan {
         param($queue, $control)
         Start-ClaudeSessionScan -ProjectsRoot $projectsRoot -Queue $queue -Control $control
     } -InitialCommand $ClaudeCommand -ResolveCommand {

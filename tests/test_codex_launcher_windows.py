@@ -15,7 +15,7 @@ POWERSHELL = shutil.which("powershell.exe") if os.name == "nt" else None
 
 @unittest.skipUnless(POWERSHELL, "Windows PowerShell is required")
 class WindowsCodexLauncherTests(unittest.TestCase):
-    def launch(self, host=None, separate=False):
+    def launch(self, host=None, separate=False, skip_permissions=None):
         script_path = str(ROOT / "resume-codex-sessions.ps1").replace("'", "''")
         script = f"$ErrorActionPreference = 'Stop'\n. '{script_path}'"
         if host:
@@ -25,14 +25,13 @@ $CodexCommand = 'fake-codex.exe'
 $DataHome = 'C:\fixture-codex-home'
 $env:RESUME_AUTO_SELECT = '0'
 $env:RESUME_DRY_RUN = '0'
-$env:RESUME_SKIP_PERMISSIONS = $null
 $env:RESUME_PROXY = $null
 $env:HTTP_PROXY = $env:HTTPS_PROXY = $env:ALL_PROXY = 'http://127.0.0.1:17890'
 $env:NO_PROXY = 'localhost,127.0.0.1'
 $script:launches = New-Object 'System.Collections.Generic.List[object]'
 $script:weztermGroups = @()
-function Start-CodexWezTerm {
-    param($Groups)
+function Start-ResumeWezTerm {
+    param($Groups, $Provider)
     $script:weztermGroups = @($Groups)
 }
 function Start-Process {
@@ -59,6 +58,7 @@ function Show-CodexSessionPicker {
 }
 """
         script += f"$script:separate = ${str(separate).lower()}\n"
+        script += "$env:RESUME_SKIP_PERMISSIONS = " + ("$null" if skip_permissions is None else f"'{skip_permissions}'") + "\n"
         script += r"""
 Invoke-CodexResume
 ConvertTo-Json -InputObject @{ launches=@($script:launches.ToArray()); groups=@($script:weztermGroups) } -Depth 8 -Compress
@@ -84,14 +84,18 @@ ConvertTo-Json -InputObject @{ launches=@($script:launches.ToArray()); groups=@(
                     commands.append(base64.b64decode(arguments[index + 1]).decode("utf-16-le"))
         return commands
 
-    def assert_session_commands(self, launches):
+    def assert_session_commands(self, launches, bypass=True):
         commands = self.decoded_commands(launches)
         self.assertEqual(len(commands), 3)
         resumed = [command for command in commands if " resume " in command]
         self.assertEqual(len(resumed), 2)
         for command in resumed:
             self.assertIn("--no-daemon", command)
-            self.assertIn("--dangerously-bypass-approvals-and-sandbox", command)
+            if bypass:
+                self.assertIn("--dangerously-bypass-approvals-and-sandbox", command)
+            else:
+                for flag in ("--dangerously-bypass-approvals-and-sandbox", "--sandbox", "--ask-for-approval"):
+                    self.assertNotIn(flag, command)
         for command in commands:
             self.assertIn("$env:CODEX_HOME = 'C:\\fixture-codex-home'", command)
             self.assertIn("http://127.0.0.1:17890", command)
@@ -104,6 +108,11 @@ ConvertTo-Json -InputObject @{ launches=@($script:launches.ToArray()); groups=@(
         tabs = result["groups"][0]["tabs"]
         self.assertEqual(len(tabs), 3)
         self.assert_session_commands([{"Arguments": tab["args"]} for tab in tabs])
+
+    def test_skip_permissions_zero_keeps_codex_default_approvals(self):
+        result = self.launch(skip_permissions="0")
+        tabs = result["groups"][0]["tabs"]
+        self.assert_session_commands([{"Arguments": tab["args"]} for tab in tabs], bypass=False)
 
     def test_independent_group_gets_its_own_wezterm_window(self):
         result = self.launch(separate=True)

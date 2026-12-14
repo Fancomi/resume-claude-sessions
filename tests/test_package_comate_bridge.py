@@ -11,6 +11,7 @@ VSIX = ROOT / "dist/resume-claude-sessions-bridge-0.1.0.vsix"
 INSTALLER = ROOT / "scripts/install-comate-bridge.sh"
 
 
+@unittest.skipIf(os.name == "nt", "requires python3 and bash")
 class PackageTests(unittest.TestCase):
     def test_vsix_contains_required_files(self):
         subprocess.run(["python3", "scripts/package-comate-bridge.py"], cwd=ROOT, check=True)
@@ -39,6 +40,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(first_bytes, second_bytes)
 
 
+@unittest.skipIf(os.name == "nt", "requires python3 and bash")
 class InstallerSourceSafetyTests(unittest.TestCase):
     def test_installer_source_is_safe(self):
         source = INSTALLER.read_text()
@@ -53,6 +55,7 @@ def _make_fake_cli(path: Path) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
+@unittest.skipIf(os.name == "nt", "requires python3 and bash")
 class InstallerCliDiscoveryTests(unittest.TestCase):
     """Prove the installer finds a CLI via VSCODE_GIT_ASKPASS_NODE-derived
     remote-cli discovery, without ever invoking a real Comate binary."""

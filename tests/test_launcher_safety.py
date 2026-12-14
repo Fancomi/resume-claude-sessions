@@ -31,6 +31,8 @@ SOURCE_PATH = ROOT / "resume-sessions.sh"
 ENTRY_POINT = ROOT / "resume-claude-sessions.sh"
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class LauncherSafetyTests(unittest.TestCase):
     """Source-level checks: no reuse/reload path, bridge attempted first."""
 
@@ -86,6 +88,8 @@ class LauncherSafetyTests(unittest.TestCase):
         self.assertNotIn("--ipc-hook", body)
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class PairScriptSafetyTests(unittest.TestCase):
     """Source-level checks for scripts/pair-comate-bridge.sh.
 
@@ -112,6 +116,8 @@ class PairScriptSafetyTests(unittest.TestCase):
         self.assertNotIn("probe-paired", self.source)
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class IntegrationTestScriptSafetyTests(unittest.TestCase):
     """Source-level checks for scripts/test-comate-bridge-window.sh.
 
@@ -330,6 +336,8 @@ class LauncherSandboxMixin:
         return result
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class LauncherBridgeSubprocessTests(LauncherSandboxMixin, unittest.TestCase):
     """Runs the real shell script against fake bridge client + fake Comate CLI.
 
@@ -426,6 +434,8 @@ class LauncherBridgeSubprocessTests(LauncherSandboxMixin, unittest.TestCase):
         self.assertNotIn("cd '", result.stdout)
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class PrintModeSourceTests(unittest.TestCase):
     """Source-level checks: print is the default, and it launches nothing."""
 
@@ -464,6 +474,8 @@ class PrintModeSourceTests(unittest.TestCase):
             self.assertNotIn(forbidden, body)
 
 
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class LauncherPrintModeTests(LauncherSandboxMixin, unittest.TestCase):
     """print mode must emit paste-ready commands and launch absolutely nothing."""
 

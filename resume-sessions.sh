@@ -64,6 +64,21 @@ first_cwd() {
   grep -m1 -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" 2>/dev/null \
     | sed -E 's/.*"cwd"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' | sed 's/\\\//\//g'
 }
+# Claude appends records without a timestamp (cost-state and similar bookkeeping),
+# often to several transcripts at once, so mtime drifts from real activity. Use
+# the last UTC timestamp in the tail; callers fall back to mtime when it is empty.
+last_activity_epoch() {
+  local ts
+  ts="$(tail -c 65536 "$1" 2>/dev/null | grep -o '"timestamp"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | tail -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+  case "$ts" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z) ;;
+    *) return 0 ;;
+  esac
+  ts="${ts%%.*}"; ts="${ts%Z}"
+  # BSD first: on macOS `date -d` is a different, privileged option.
+  date -u -j -f '%Y-%m-%dT%H:%M:%S' "$ts" '+%s' 2>/dev/null || date -u -d "${ts/T/ }" '+%s' 2>/dev/null
+}
 epoch_date() { date -r "$1" '+%Y-%m-%d' 2>/dev/null || date -d "@$1" '+%Y-%m-%d'; }
 epoch_time() { date -r "$1" '+%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%m-%d %H:%M'; }
 day_label() {
@@ -150,17 +165,21 @@ add_session() {   # $1 epoch  $2 id  $3 cwd  $4 display name
 
 # --- discover sessions -------------------------------------------------------
 discover_claude() {
-  local f cwd id ep rec rest records=()
+  local f cwd id ep rec rest seen=" " records=()
   while IFS= read -r -d '' f; do
-    case "$f" in *subagents*) continue;; esac
+    case "${f#"$PROJECTS_ROOT"}" in */subagents/*) continue;; esac
     cwd="$(first_cwd "$f")"; [ -z "$cwd" ] && continue; [ -d "$cwd" ] || continue
-    id="$(basename "$f" .jsonl)"; ep="$(mtime_epoch "$f")"
+    id="$(basename "$f" .jsonl)"
+    ep="$(last_activity_epoch "$f")"; [ -n "$ep" ] || ep="$(mtime_epoch "$f")"
     records+=("$ep	$id	$cwd")
   done < <(find "$PROJECTS_ROOT" -type f -name '*.jsonl' -print0)
   [ "${#records[@]}" -eq 0 ] && { echo "No Claude sessions found." >&2; exit 0; }
   IFS=$'\n' records=($(printf '%s\n' "${records[@]}" | sort -t'	' -k1,1nr)); unset IFS
   for rec in "${records[@]}"; do
     ep="${rec%%	*}"; rest="${rec#*	}"; id="${rest%%	*}"; cwd="${rest#*	}"
+    # Newest first, so a duplicate ID in another project folder is the older copy.
+    case "$seen" in *" $id "*) continue;; esac
+    seen="$seen$id "
     add_session "$ep" "$id" "$cwd" "$(basename "$cwd")"
   done
 }

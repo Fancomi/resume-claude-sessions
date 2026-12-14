@@ -38,6 +38,8 @@ def short_tmpdir():
     return tempfile.gettempdir()
 
 
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
 class ClientTests(unittest.TestCase):
     def test_identity_matches_node_contract(self):
         ipc = "/tmp/vscode-ipc-a.sock"
@@ -231,6 +233,8 @@ def _silent_handler(conn):
     time.sleep(0.5)
 
 
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
 class SendRequestTests(unittest.TestCase):
     def test_send_request_returns_server_response(self):
         server = FakeBridgeServer(_echo_handler)
@@ -412,6 +416,8 @@ class SendRequestTests(unittest.TestCase):
             server.close()
 
 
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
 class ProbeTests(unittest.TestCase):
     def test_probe_succeeds_against_metadata_and_live_socket(self):
         from bridge.comate_bridge_client import probe
@@ -445,6 +451,8 @@ class ProbeTests(unittest.TestCase):
                 probe("/tmp/vscode-ipc-missing.sock", timeout=0.05, uid=os.getuid(), tmpdir=tmpdir)
 
 
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
 class _PairingFixture(unittest.TestCase):
     """Shared helpers for building fake live-candidate sockets/metadata on disk.
 
@@ -733,6 +741,8 @@ class ResolvePairingTests(_PairingFixture):
             resolve_pairing(self.workspace, uid=self.uid, tmpdir=self.tmpdir)
 
 
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
+@unittest.skipIf(os.name == "nt", "the Comate bridge uses Unix sockets")
 class CliTests(unittest.TestCase):
     """Exercise the probe/send-input0 CLI subcommands as subprocesses."""
 
