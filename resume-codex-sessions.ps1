@@ -24,6 +24,29 @@ function Test-CodexSubagent($Source) {
     return $false
 }
 
+function Get-CodexTranscriptChatTime([System.IO.FileInfo]$File) {
+    $lines = @(Read-ResumeTailLines -File $File -MaxBytes 4194304)
+    for ($index = $lines.Count - 1; $index -ge 0; $index--) {
+        $line = $lines[$index]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $candidate = ($line -match '(?<!\\)"type"\s*:\s*"response_item"' -and $line -match '(?<!\\)"type"\s*:\s*"message"' -and $line -match '(?<!\\)"role"\s*:\s*"(?:user|assistant)"') -or ($line -match '(?<!\\)"type"\s*:\s*"event_msg"' -and $line -match '(?<!\\)"type"\s*:\s*"(?:user_message|agent_message)"')
+        if (-not $candidate) { continue }
+        try {
+            $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            $payload = $record.payload
+            if ($null -eq $payload) { continue }
+            $isChat = ($record.type -eq 'response_item' -and $payload.type -eq 'message' -and $payload.role -in @('user', 'assistant')) -or ($record.type -eq 'event_msg' -and $payload.type -in @('user_message', 'agent_message'))
+        } catch { continue }
+        if (-not $isChat) { continue }
+        if ($line -match '"timestamp"\s*:\s*"([^"]+)"') {
+            try {
+                return [DateTimeOffset]::Parse($matches[1], [Globalization.CultureInfo]::InvariantCulture).LocalDateTime
+            } catch { continue }
+        }
+    }
+    return $null
+}
+
 function Get-CodexSessionFile([System.IO.FileInfo]$File, [switch]$IncludeSubagents) {
     $reader = $null
     $stream = $null
@@ -44,11 +67,16 @@ function Get-CodexSessionFile([System.IO.FileInfo]$File, [switch]$IncludeSubagen
             if (-not [guid]::TryParseExact($id, 'D', [ref]$parsedId)) { break }
             $cwd = $meta.cwd
             if ($cwd -isnot [string] -or -not [System.IO.Path]::IsPathRooted($cwd) -or -not (Test-Path -LiteralPath $cwd -PathType Container)) { break }
+            $modified = $File.LastWriteTime
+            $chat = Get-CodexTranscriptChatTime $File
+            if ($null -eq $chat) { $chat = $modified }
             return [pscustomobject]@{
                 Id = $parsedId.ToString()
                 Cwd = $cwd
                 Name = $(if (Split-Path -Path $cwd -Leaf) { Split-Path -Path $cwd -Leaf } else { $cwd })
-                LastSeen = $File.LastWriteTime
+                LastSeen = $modified
+                LastChat = $chat
+                LastActivity = $modified
             }
         }
     } catch {
@@ -67,7 +95,7 @@ function Get-CodexSessions([string]$SessionsRoot, [switch]$IncludeSubagents) {
     Get-ChildItem -LiteralPath $SessionsRoot -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | ForEach-Object {
         Add-ResumeSession $byId (Get-CodexSessionFile -File $_ -IncludeSubagents:$IncludeSubagents)
     }
-    $byId.Values | Sort-Object @{Expression='LastSeen'; Descending=$true}, Id
+    Sort-ResumeSessions $byId.Values (Get-ResumeSortMode)
 }
 
 function Start-CodexSessionScan([string]$SessionsRoot, [bool]$IncludeSubagents, $Queue, $Control) {
@@ -143,8 +171,10 @@ function Invoke-CodexResume {
     }
     if ($automatic) {
         $runningIds = Get-CodexRunningIds
-        $latestDate = $sessions[0].LastSeen.Date
-        $chosen = @($sessions | Where-Object { $_.LastSeen.Date -eq $latestDate -and -not $runningIds.ContainsKey($_.Id) } | ForEach-Object {
+        $sortMode = Get-ResumeSortMode
+        $sessions = @(Sort-ResumeSessions $sessions $sortMode)
+        $latestDate = if ($sessions.Count) { (Get-ResumeEffectiveTime $sessions[0] $sortMode).Date } else { $null }
+        $chosen = @($sessions | Where-Object { (Get-ResumeEffectiveTime $_ $sortMode).Date -eq $latestDate -and -not $runningIds.ContainsKey($_.Id) } | ForEach-Object {
             [pscustomobject]@{ Session=$_; Group='1'; Cli=$false }
         })
     } else { $chosen = @(Show-CodexSessionPicker -Sessions $sessions -SessionsRoot $sessionsRoot -IncludeSubagents:$includeAgents) }

@@ -64,13 +64,9 @@ first_cwd() {
   grep -m1 -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" 2>/dev/null \
     | sed -E 's/.*"cwd"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/' | sed 's/\\\//\//g'
 }
-# Claude appends records without a timestamp (cost-state and similar bookkeeping),
-# often to several transcripts at once, so mtime drifts from real activity. Use
-# the last UTC timestamp in the tail; callers fall back to mtime when it is empty.
-last_activity_epoch() {
-  local ts
-  ts="$(tail -c 65536 "$1" 2>/dev/null | grep -o '"timestamp"[[:space:]]*:[[:space:]]*"[^"]*"' \
-    | tail -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+# Turn a Claude/Codex ISO UTC timestamp into an epoch; prints nothing if invalid.
+timestamp_epoch() {
+  local ts="$1"
   case "$ts" in
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z) ;;
     *) return 0 ;;
@@ -78,6 +74,76 @@ last_activity_epoch() {
   ts="${ts%%.*}"; ts="${ts%Z}"
   # BSD first: on macOS `date -d` is a different, privileged option.
   date -u -j -f '%Y-%m-%dT%H:%M:%S' "$ts" '+%s' 2>/dev/null || date -u -d "${ts/T/ }" '+%s' 2>/dev/null
+}
+# Last timestamp of any record (legacy "last activity"; includes bookkeeping).
+# Claude appends records without a timestamp (cost-state and similar bookkeeping),
+# often to several transcripts at once, so mtime drifts from real activity.
+last_activity_epoch() {
+  local ts
+  ts="$(tail -c 65536 "$1" 2>/dev/null | grep -a -o '"timestamp"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | tail -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+  timestamp_epoch "$ts"
+}
+# Last actual user/assistant chat message timestamp. Bookkeeping records
+# (queue-operation/api-request/last-prompt/system/cost-state/... and nested
+# progress messages) are ignored so opening or idling a session does not move
+# it up the list.
+last_chat_epoch() {
+  local f="$1" ts="" py
+  py="${RESUME_PYBIN:-}"
+  [ -n "$py" ] || py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+  if [ -n "$(command -v "$py" 2>/dev/null)" ]; then
+    ts="$("$py" - "$f" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path, "rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        position = stream.tell()
+        leftover = b""
+        while position > 0:
+            take = min(262144, position)
+            position -= take
+            stream.seek(position)
+            data = stream.read(take) + leftover
+            lines = data.split(b"\n")
+            if position > 0:
+                leftover = lines.pop(0)
+            else:
+                leftover = b""
+            for raw in reversed(lines):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    record = json.loads(raw.decode("utf-8", errors="replace"))
+                except (ValueError, TypeError):
+                    continue
+                if (isinstance(record, dict) and record.get("type") in ("user", "assistant")
+                        and isinstance(record.get("timestamp"), str)):
+                    print(record["timestamp"])
+                    raise SystemExit(0)
+except OSError:
+    pass
+PY
+)"
+  fi
+  if [ -z "$ts" ]; then
+    # Pure-shell fallback (no Python): line-level regex, excluding progress
+    # records whose nested payload can contain a `"type":"user"` field.
+    ts="$(tail -c 1048576 "$f" 2>/dev/null \
+      | grep -a -v -E '"type"[[:space:]]*:[[:space:]]*"progress"' \
+      | grep -a -E '"type"[[:space:]]*:[[:space:]]*"(user|assistant)"' \
+      | grep -a -o '"timestamp"[[:space:]]*:[[:space:]]*"[^"]*"' \
+      | tail -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+    if [ -z "$ts" ]; then
+      ts="$(grep -a -v -E '"type"[[:space:]]*:[[:space:]]*"progress"' "$f" 2>/dev/null \
+        | grep -a -E '"type"[[:space:]]*:[[:space:]]*"(user|assistant)"' \
+        | grep -a -o '"timestamp"[[:space:]]*:[[:space:]]*"[^"]*"' \
+        | tail -n 1 | sed -E 's/.*"([^"]*)"$/\1/')"
+    fi
+  fi
+  timestamp_epoch "$ts"
 }
 epoch_date() { date -r "$1" '+%Y-%m-%d' 2>/dev/null || date -d "@$1" '+%Y-%m-%d'; }
 epoch_time() { date -r "$1" '+%m-%d %H:%M' 2>/dev/null || date -d "@$1" '+%m-%d %H:%M'; }
@@ -140,9 +206,19 @@ esac
 # none of its own bypass flags (falling back to Codex's own safe defaults).
 if [ "${RESUME_SKIP_PERMISSIONS:-1}" = "1" ]; then SKIP_PERMISSIONS=1; else SKIP_PERMISSIONS=0; fi
 
+# List date/order basis. Default "chat" = last user/assistant chat record;
+# "activity" = legacy last-activity (last timestamped record / file mtime).
+SORT_MODE="${RESUME_SORT:-chat}"
+case "$SORT_MODE" in
+  chat|activity) ;;
+  *) echo "Unknown RESUME_SORT: $SORT_MODE (expected chat or activity)" >&2; exit 2 ;;
+esac
+
 # parallel arrays indexed by session number
 sel_id=(); sel_cwd=(); sel_name=(); sel_date=(); sel_time=()
 sel_checked=(); sel_group=(); sel_cli=()
+sel_epoch_chat=(); sel_epoch_activity=()
+sel_touched=0
 newest_date=""; group_of_date=""
 if [ "$PROVIDER" = "codex" ]; then next_group=1; else next_group=0; fi
 group_for_date() {                          # stable integer group id per date -> sets $REPLY_GROUP
@@ -152,12 +228,17 @@ group_for_date() {                          # stable integer group id per date -
   done
   REPLY_GROUP="$next_group"; group_of_date="$group_of_date $d=$next_group"; next_group=$((next_group+1))
 }
-add_session() {   # $1 epoch  $2 id  $3 cwd  $4 display name
-  local ep="$1" id="$2" cwd="$3" name="$4" d t
+effective_session_epoch() {
+  if [ "$SORT_MODE" = "activity" ]; then printf '%s' "${sel_epoch_activity[$1]}"; else printf '%s' "${sel_epoch_chat[$1]}"; fi
+}
+add_session() {   # $1 chat epoch  $2 activity epoch  $3 id  $4 cwd  $5 display name
+  local chat_ep="$1" act_ep="$2" id="$3" cwd="$4" name="$5" ep d t
+  if [ "$SORT_MODE" = "activity" ]; then ep="$act_ep"; else ep="$chat_ep"; fi
   d="$(epoch_date "$ep")"; t="$(epoch_time "$ep")"
   [ -z "$newest_date" ] && newest_date="$d"
   sel_id+=("$id"); sel_cwd+=("$cwd"); sel_name+=("$name")
   sel_date+=("$d"); sel_time+=("$t")
+  sel_epoch_chat+=("$chat_ep"); sel_epoch_activity+=("$act_ep")
   [ "$d" = "$newest_date" ] && sel_checked+=("1") || sel_checked+=("0")
   group_for_date "$d"; sel_group+=("$REPLY_GROUP")
   sel_cli+=("0")
@@ -165,39 +246,77 @@ add_session() {   # $1 epoch  $2 id  $3 cwd  $4 display name
 
 # --- discover sessions -------------------------------------------------------
 discover_claude() {
-  local f cwd id ep rec rest seen=" " records=()
+  local f cwd id chat_ep act_ep eff rec rest seen=" " records=()
   while IFS= read -r -d '' f; do
     case "${f#"$PROJECTS_ROOT"}" in */subagents/*) continue;; esac
     cwd="$(first_cwd "$f")"; [ -z "$cwd" ] && continue; [ -d "$cwd" ] || continue
     id="$(basename "$f" .jsonl)"
-    ep="$(last_activity_epoch "$f")"; [ -n "$ep" ] || ep="$(mtime_epoch "$f")"
-    records+=("$ep	$id	$cwd")
+    chat_ep="$(last_chat_epoch "$f")"; [ -n "$chat_ep" ] || chat_ep="$(mtime_epoch "$f")"
+    act_ep="$(last_activity_epoch "$f")"; [ -n "$act_ep" ] || act_ep="$(mtime_epoch "$f")"
+    if [ "$SORT_MODE" = "activity" ]; then eff="$act_ep"; else eff="$chat_ep"; fi
+    records+=("$eff	$chat_ep	$act_ep	$id	$cwd")
   done < <(find "$PROJECTS_ROOT" -type f -name '*.jsonl' -print0)
   [ "${#records[@]}" -eq 0 ] && { echo "No Claude sessions found." >&2; exit 0; }
-  IFS=$'\n' records=($(printf '%s\n' "${records[@]}" | sort -t'	' -k1,1nr)); unset IFS
+  IFS=$'\n' records=($(printf '%s\n' "${records[@]}" | sort -t'	' -k1,1nr -k4,4)); unset IFS
   for rec in "${records[@]}"; do
-    ep="${rec%%	*}"; rest="${rec#*	}"; id="${rest%%	*}"; cwd="${rest#*	}"
+    eff="${rec%%	*}"; rest="${rec#*	}"
+    chat_ep="${rest%%	*}"; rest="${rest#*	}"
+    act_ep="${rest%%	*}"; rest="${rest#*	}"
+    id="${rest%%	*}"; cwd="${rest#*	}"
     # Newest first, so a duplicate ID in another project folder is the older copy.
     case "$seen" in *" $id "*) continue;; esac
     seen="$seen$id "
-    add_session "$ep" "$id" "$cwd" "$(basename "$cwd")"
+    add_session "$chat_ep" "$act_ep" "$id" "$cwd" "$(basename "$cwd")"
   done
 }
 CODEX_SCAN_FILE=""   # global: the EXIT trap runs after discover_codex returns
 discover_codex() {
-  local ep id cwd
+  local chat_ep act_ep id cwd
   CODEX_SCAN_FILE="$(mktemp "${TMPDIR:-/tmp}/resume-codex.XXXXXX")" || exit 1
   trap 'rm -f -- "${CODEX_SCAN_FILE:-}"' EXIT
   local scan_args=(--root "$SESSIONS_ROOT" --format nul)
   [ "${RESUME_INCLUDE_SUBAGENTS:-0}" = "1" ] && scan_args+=(--include-subagents)
-  "$PYBIN" "$SESSION_HELPER" "${scan_args[@]}" > "$CODEX_SCAN_FILE" || exit 1
-  while IFS= read -r -d '' ep && IFS= read -r -d '' id && IFS= read -r -d '' cwd; do
-    add_session "$ep" "$id" "$cwd" "$(basename "$cwd") [${id:0:8}]"
+  RESUME_SORT="$SORT_MODE" "$PYBIN" "$SESSION_HELPER" "${scan_args[@]}" > "$CODEX_SCAN_FILE" || exit 1
+  while IFS= read -r -d '' chat_ep && IFS= read -r -d '' act_ep && IFS= read -r -d '' id && IFS= read -r -d '' cwd; do
+    add_session "$chat_ep" "$act_ep" "$id" "$cwd" "$(basename "$cwd") [${id:0:8}]"
   done < "$CODEX_SCAN_FILE"
 }
 "discover_$PROVIDER"
 total="${#sel_id[@]}"
 [ "$total" -eq 0 ] && { echo "No $PROVIDER_LABEL sessions found." >&2; exit 0; }
+
+# Re-order/regroup sessions after the user toggles the sort basis. Checked,
+# group and +CLI choices stay attached to their sessions; if the user has not
+# touched the checkboxes yet, the default (newest date) is re-applied.
+resort_sessions() {
+  local sorted ep i
+  local new_id=() new_cwd=() new_name=() new_date=() new_time=()
+  local new_checked=() new_group=() new_cli=() new_chat=() new_act=()
+  sorted="$(for ((i=0;i<total;i++)); do
+    printf '%s\t%s\n' "$(effective_session_epoch "$i")" "$i"
+  done | sort -t$'\t' -k1,1nr -k2,2n)"
+  while IFS=$'\t' read -r ep i; do
+    [ -n "$i" ] || continue
+    new_id+=("${sel_id[$i]}"); new_cwd+=("${sel_cwd[$i]}"); new_name+=("${sel_name[$i]}")
+    new_chat+=("${sel_epoch_chat[$i]}"); new_act+=("${sel_epoch_activity[$i]}")
+    new_date+=("$(epoch_date "$ep")"); new_time+=("$(epoch_time "$ep")")
+    new_checked+=("${sel_checked[$i]}"); new_group+=("${sel_group[$i]}"); new_cli+=("${sel_cli[$i]}")
+  done <<< "$sorted"
+  sel_id=("${new_id[@]}"); sel_cwd=("${new_cwd[@]}"); sel_name=("${new_name[@]}")
+  sel_epoch_chat=("${new_chat[@]}"); sel_epoch_activity=("${new_act[@]}")
+  sel_date=("${new_date[@]}"); sel_time=("${new_time[@]}")
+  sel_checked=("${new_checked[@]}"); sel_group=("${new_group[@]}"); sel_cli=("${new_cli[@]}")
+  newest_date="${sel_date[0]:-}"
+  if [ "$sel_touched" != "1" ]; then
+    for ((i=0;i<total;i++)); do
+      if [ "${sel_date[$i]}" = "$newest_date" ]; then sel_checked[$i]="1"; else sel_checked[$i]="0"; fi
+    done
+  fi
+}
+toggle_sort_mode() {
+  if [ "$SORT_MODE" = "activity" ]; then SORT_MODE="chat"; else SORT_MODE="activity"; fi
+  resort_sessions
+}
 
 # --- launch-mode detection ---------------------------------------------------
 # RESUME_FORCE_LAUNCH names a mode directly, or `auto` for platform sniffing.
@@ -314,7 +433,7 @@ TUI_DREW=0      # set by select_tui; launch_print clears the screen only if the
                 # full-screen picker actually drew a frame over it.
 select_tui() {
   [ -t 0 ] && [ -t 1 ] || { select_plain; return; }
-  local cur=1 key rest r si off=0
+  local cur=1 key rest r si off=0 keep_id found_i rr sort_name
   # start cursor on first real session
   for ((r=0;r<nrows;r++)); do case "${rows[$r]}" in H:*) ;; *) cur=$r; break;; esac; done
   tput civis 2>/dev/null || true
@@ -326,6 +445,7 @@ select_tui() {
 
   draw() {
     local lines vis top bot r item si mark grp cli hd fold
+    if [ "$SORT_MODE" = "activity" ]; then sort_name="最后活动"; else sort_name="最后聊天"; fi
     lines="$(term_rows)"
     vis=$((lines - 5))                       # reserve: title + 2 hint lines + status + prompt safety
     [ "$vis" -lt 3 ] && vis=3
@@ -340,7 +460,7 @@ select_tui() {
     printf '\033[H'
     printf "\033[1m %s 会话 · 按日期分组\033[0m\033[K\n" "$PROVIDER_LABEL"
     printf " \033[2m↑↓/jk 移动 · ←折叠 →展开 · f 下翻页 b 上翻页 · [ ] 上/下一日期\033[0m\033[K\n"
-    printf " \033[2m空格勾选 · g 设窗口组 · c 加CLI标签 · a 全选 n 全不选 · / 搜索 · 回车确认 · q 退出\033[0m\033[K\n"
+    printf " \033[2m空格勾选 · g 设窗口组 · c 加CLI标签 · a 全选 n 全不选 · s 排序 · / 搜索 · 回车确认 · q 退出\033[0m\033[K\n"
     for ((r=top;r<bot;r++)); do
       item="${rows[$r]}"
       if [ "${item:0:2}" = "H:" ]; then
@@ -360,8 +480,8 @@ select_tui() {
     done
     local shown=$((bot-top)) nsel=0 i
     for ((i=0;i<total;i++)); do [ "${sel_checked[$i]}" = "1" ] && nsel=$((nsel+1)); done
-    printf " \033[2m[%d-%d/%d 行 · 已选 %d]  相同 G 号=合并到一个窗口的多个标签页\033[0m\033[K\n" \
-      $((top+1)) "$bot" "$nrows" "$nsel"
+    printf " \033[2m[%d-%d/%d 行 · 已选 %d · 排序:%s(s切换)]  相同 G 号=合并到一个窗口的多个标签页\033[0m\033[K\n" \
+      $((top+1)) "$bot" "$nrows" "$nsel" "$sort_name"
     printf '\033[J'                          # erase anything below the status line
   }
   move() { local dir="$1"; cur=$((cur+dir)); [ "$cur" -lt 0 ] && cur=0; [ "$cur" -ge "$nrows" ] && cur=$((nrows-1)); }
@@ -402,6 +522,7 @@ select_tui() {
       PU|b|B) page -1 ;; PD|f|F) page 1 ;;         # f/b page down/up (no Page keys needed)
       '[') jump_hdr -1 ;;  ']') jump_hdr 1 ;;      # [ / ] jump between date groups
       ' ')
+        sel_touched=1
         if [ "${item:0:2}" = "H:" ]; then toggle_date_group "${item:2}"
         else si="$item"; [ "${sel_checked[$si]}" = "1" ] && sel_checked[$si]="0" || sel_checked[$si]="1"; fi ;;
       g|G)
@@ -411,6 +532,20 @@ select_tui() {
           [[ "$g" =~ ^[0-9]+$ ]] && sel_group[$item]="$g"
         fi ;;
       c|C) [ "${item:0:2}" != "H:" ] && { si="$item"; [ "${sel_cli[$si]}" = "1" ] && sel_cli[$si]="0" || sel_cli[$si]="1"; } ;;
+      s|S)
+        keep_id=""
+        [ "${item:0:2}" != "H:" ] && keep_id="${sel_id[$item]}"
+        toggle_sort_mode
+        build_rows
+        if [ -n "$keep_id" ]; then
+          found_i=""
+          for ((si=0;si<total;si++)); do [ "${sel_id[$si]}" = "$keep_id" ] && { found_i="$si"; break; }; done
+          if [ -n "$found_i" ]; then
+            for ((rr=0;rr<nrows;rr++)); do [ "${rows[$rr]}" = "$found_i" ] && { cur="$rr"; break; }; done
+          fi
+        else
+          cur=0
+        fi ;;
       /)  # incremental path filter: jump to first session whose cwd matches
         tput cnorm 2>/dev/null||true; printf "\n  搜索路径关键字: "; read -r q; tput civis 2>/dev/null||true
         if [ -n "$q" ]; then
@@ -418,8 +553,8 @@ select_tui() {
             case "${rows[$r]}" in H:*) ;; *) case "${sel_cwd[${rows[$r]}]}" in *"$q"*) cur="$r"; break;; esac;; esac
           done
         fi ;;
-      a|A) for ((si=0;si<total;si++)); do sel_checked[$si]="1"; done ;;
-      n|N) for ((si=0;si<total;si++)); do sel_checked[$si]="0"; done ;;
+      a|A) sel_touched=1; for ((si=0;si<total;si++)); do sel_checked[$si]="1"; done ;;
+      n|N) sel_touched=1; for ((si=0;si<total;si++)); do sel_checked[$si]="0"; done ;;
       q|Q) tput cnorm 2>/dev/null||true; echo "已取消。"; exit 0 ;;
       '') break ;;
     esac
@@ -430,16 +565,17 @@ select_tui() {
 
 # --- plain fallback (non-TTY / piped) ----------------------------------------
 select_plain() {
-  local i line tok
+  local i line tok sort_name
   print_plain() {
     local last="" i mark grp
-    echo; echo "==== $PROVIDER_LABEL 会话（按日期分组）===="
+    if [ "$SORT_MODE" = "activity" ]; then sort_name="最后活动"; else sort_name="最后聊天"; fi
+    echo; echo "==== $PROVIDER_LABEL 会话（按日期分组 · 排序: $sort_name）===="
     for ((i=0;i<total;i++)); do
       [ "${sel_date[$i]}" != "$last" ] && { last="${sel_date[$i]}"; echo; echo "  ▼ $(day_label "$last")"; }
       [ "${sel_checked[$i]}" = "1" ] && mark="x" || mark=" "; grp="G${sel_group[$i]}"
       printf "   [%s] %3d %-4s %s   %s\n" "$mark" "$((i+1))" "$grp" "${sel_time[$i]}" "${sel_cwd[$i]}"
     done
-    echo; echo "数字/范围切换(1 3 5-8) · gN:M 设组(会话N→组M) · cN 切CLI · a全选 n全不选 · 回车确认 · q退出"
+    echo; echo "数字/范围切换(1 3 5-8) · gN:M 设组(会话N→组M) · cN 切CLI · a全选 n全不选 · s切换排序 · 回车确认 · q退出"
   }
   print_plain
   while true; do
@@ -448,8 +584,9 @@ select_plain() {
     case "$line" in
       q|Q) echo "已取消。"; exit 0 ;;
       "" ) break ;;
-      a|A) for ((i=0;i<total;i++)); do sel_checked[$i]="1"; done ;;
-      n|N) for ((i=0;i<total;i++)); do sel_checked[$i]="0"; done ;;
+      a|A) sel_touched=1; for ((i=0;i<total;i++)); do sel_checked[$i]="1"; done ;;
+      n|N) sel_touched=1; for ((i=0;i<total;i++)); do sel_checked[$i]="0"; done ;;
+      s|S) toggle_sort_mode ;;
       g*) tok="${line#g}"; local nn="${tok%%:*}" mm="${tok#*:}"
           [[ "$nn" =~ ^[0-9]+$ && "$mm" =~ ^[0-9]+$ && "$nn" -ge 1 && "$nn" -le "$total" ]] && sel_group[$((nn-1))]="$mm" ;;
       c*) tok="${line#c}"; [[ "$tok" =~ ^[0-9]+$ && "$tok" -ge 1 && "$tok" -le "$total" ]] && \
@@ -457,10 +594,10 @@ select_plain() {
       *) for tok in $line; do
            if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
              for ((n=${BASH_REMATCH[1]};n<=${BASH_REMATCH[2]};n++)); do
-               [ "$n" -ge 1 ] && [ "$n" -le "$total" ] && { [ "${sel_checked[$((n-1))]}" = "1" ] && sel_checked[$((n-1))]="0" || sel_checked[$((n-1))]="1"; }
+               [ "$n" -ge 1 ] && [ "$n" -le "$total" ] && { sel_touched=1; [ "${sel_checked[$((n-1))]}" = "1" ] && sel_checked[$((n-1))]="0" || sel_checked[$((n-1))]="1"; }
              done
            elif [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] && [ "$tok" -le "$total" ]; then
-             [ "${sel_checked[$((tok-1))]}" = "1" ] && sel_checked[$((tok-1))]="0" || sel_checked[$((tok-1))]="1"
+             sel_touched=1; [ "${sel_checked[$((tok-1))]}" = "1" ] && sel_checked[$((tok-1))]="0" || sel_checked[$((tok-1))]="1"
            fi
          done ;;
     esac
@@ -482,11 +619,14 @@ select_gui() {
     display_path="$(sanitize_tsv "${sel_cwd[$i]}")"
     display_name="$display_path"
     [ "$PROVIDER" = "codex" ] && display_name="$display_path [${sel_id[$i]:0:8}]"
-    printf -v record '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "${sel_date[$i]}" "$(day_label "${sel_date[$i]}")" "${sel_time[$i]}" "${sel_group[$i]}" "${sel_checked[$i]}" "$display_path" "$display_name"
+    printf -v record '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$i" "${sel_epoch_chat[$i]}" "${sel_epoch_activity[$i]}" \
+      "${sel_group[$i]}" "${sel_checked[$i]}" "$display_path" "$display_name"
     payload+="$record"
   done
   local out
-  out="$(printf '%s' "$payload" | RESUME_GUI_TITLE="$GUI_TITLE" RESUME_GUI_HINT="$GUI_HINT" "$GUIPY" "$GUI_HELPER")" || { echo "已取消。"; exit 0; }
+  out="$(printf '%s' "$payload" | RESUME_GUI_TITLE="$GUI_TITLE" RESUME_GUI_HINT="$GUI_HINT" \
+    RESUME_GUI_SORT="$SORT_MODE" "$GUIPY" "$GUI_HELPER")" || { echo "已取消。"; exit 0; }
   [ -z "$out" ] && { chosen_idx=(); return; }
   chosen_idx=()
   while IFS=$'\t' read -r idx grp cli; do
@@ -760,7 +900,7 @@ vscode_cli() {   # echo a usable VSCode/comate CLI path, or empty
     srv="$(dirname "$VSCODE_GIT_ASKPASS_NODE")"
     for c in "$srv"/bin/remote-cli/*; do [ -x "$c" ] && { echo "$c"; return; }; done
   fi
-  for c in comate code code-insiders; do command -v "$c" >/dev/null 2>&1 && { command -v "$c"; return; }; done
+  for c in comate code code-insiders idev; do command -v "$c" >/dev/null 2>&1 && { command -v "$c"; return; }; done
 }
 
 # --- bridge path: deliver terminals into the CURRENT window, no new window ---

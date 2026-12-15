@@ -5,6 +5,60 @@ function Get-ResumeDateLabel([datetime]$Date) {
     return $Date.ToString('yyyy-MM-dd  dddd')
 }
 
+function Get-ResumeSortMode {
+    if ($env:RESUME_SORT -eq 'activity') { return 'activity' }
+    return 'chat'
+}
+
+function Get-ResumeEffectiveTime($Session, [string]$SortMode) {
+    $chat = $null
+    $activity = $null
+    if ($null -ne $Session.PSObject.Properties['LastChat']) { $chat = $Session.PSObject.Properties['LastChat'].Value }
+    if ($null -ne $Session.PSObject.Properties['LastActivity']) { $activity = $Session.PSObject.Properties['LastActivity'].Value }
+    if ($SortMode -eq 'chat' -and $null -ne $chat) { return [datetime]$chat }
+    if ($null -ne $activity) { return [datetime]$activity }
+    return [datetime]$Session.LastSeen
+}
+
+function Sort-ResumeSessions($Sessions, [string]$SortMode) {
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($session in @($Sessions)) {
+        if ($null -eq $session) { continue }
+        $items.Add([pscustomobject]@{
+            Session = $session
+            Time = (Get-ResumeEffectiveTime $session $SortMode)
+            Id = [string]$session.Id
+        })
+    }
+    return @($items | Sort-Object @{Expression='Time'; Descending=$true}, @{Expression='Id'; Ascending=$true} | ForEach-Object { $_.Session })
+}
+
+function Read-ResumeTailLines {
+    param([System.IO.FileInfo]$File, [int]$MaxBytes = 4194304)
+    $stream = $null
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $stream = [System.IO.File]::Open($File.FullName, 'Open', 'Read', $share)
+        $size = $stream.Length
+        if ($size -le 0) { return @() }
+        $take = [Math]::Min($size, $MaxBytes)
+        [void]$stream.Seek($size - $take, 'Begin')
+        $buffer = New-Object byte[] $take
+        $read = $stream.Read($buffer, 0, $take)
+        $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+        $lines = $text.Split("`n")
+        if ($take -lt $size) {
+            if ($lines.Count -gt 1) { $lines = $lines[1..($lines.Count - 1)] }
+            else { $lines = @() }
+        }
+        return $lines
+    } catch {
+        return @()
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
 function Add-ResumeSession([hashtable]$ById, $Session) {
     if ($null -ne $Session -and (-not $ById.ContainsKey($Session.Id) -or $Session.LastSeen -gt $ById[$Session.Id].LastSeen)) {
         $ById[$Session.Id] = $Session
@@ -83,12 +137,16 @@ function Update-ResumePickerSessions($State, [object[]]$Sessions) {
     $State.Rebuilding = $true
     try {
         $grid.Rows.Clear()
-        $latestDate = if ($Sessions.Count) { $Sessions[0].LastSeen.Date } else { $null }
+        $sortMode = if ($State.SortMode) { $State.SortMode } else { Get-ResumeSortMode }
+        $sorted = @(Sort-ResumeSessions $Sessions $sortMode)
+        $State.Sessions = $sorted
+        $latestDate = if ($sorted.Count) { (Get-ResumeEffectiveTime $sorted[0] $sortMode).Date } else { $null }
         $lastDate = $null
         $header = $null
         $allChecked = $true
-        foreach ($session in $Sessions) {
-            $date = $session.LastSeen.Date
+        foreach ($session in $sorted) {
+            $when = Get-ResumeEffectiveTime $session $sortMode
+            $date = $when.Date
             $dateKey = $date.ToString('yyyy-MM-dd')
             if ($date -ne $lastDate) {
                 if ($null -ne $header) { $header.Cells['Open'].Value = $allChecked }
@@ -119,7 +177,7 @@ function Update-ResumePickerSessions($State, [object[]]$Sessions) {
             $shortId = $session.Id.Substring(0, [Math]::Min(8, $session.Id.Length))
             $row.Cells['Cwd'].Value = $session.Cwd + '  [' + $shortId + ']'
             $row.Cells['Cwd'].ToolTipText = $session.Id
-            $row.Cells['Time'].Value = $session.LastSeen.ToString('MM-dd HH:mm:ss')
+            $row.Cells['Time'].Value = $when.ToString('MM-dd HH:mm:ss')
             $row.Cells['Group'].Value = if ($null -ne $old) { $old.Group } else { $State.DateGroups[$dateKey] }
             $row.Cells['Cli'].Value = if ($null -ne $old) { $old.Cli } else { $false }
             $row.Cells['Status'].Value = $(if ($State.RunningIds.ContainsKey($session.Id)) { '已打开' } else { '可恢复' })
@@ -153,9 +211,17 @@ function Show-ResumeSessionPicker {
     } else {
         '使用独立控制台，每个会话单独开窗口。+CLI 另开命令行。'
     }
-    $label.SetBounds(12, 12, 1080, 36)
+    $label.SetBounds(12, 12, 830, 36)
     $label.Anchor = 'Top,Left,Right'
     $form.Controls.Add($label)
+    $initialSortMode = Get-ResumeSortMode
+    $sortChat = New-Object System.Windows.Forms.CheckBox
+    $sortChat.Name = 'SortChat'
+    $sortChat.Text = '按最后聊天时间排序'
+    $sortChat.SetBounds(880, 14, 210, 24)
+    $sortChat.Anchor = 'Top,Right'
+    $sortChat.Checked = $initialSortMode -eq 'chat'
+    $form.Controls.Add($sortChat)
     $gridTop = 52
     if ($ResolveCommand) {
         $useCustomCommand = New-Object System.Windows.Forms.CheckBox
@@ -187,7 +253,7 @@ function Show-ResumeSessionPicker {
     $grid.RowHeadersVisible = $false
     $grid.SelectionMode = 'CellSelect'
     $grid.AutoSizeColumnsMode = 'None'
-    foreach ($spec in @(@('Open','开',45), @('Cwd','工作目录 / 会话 ID',570), @('Time','最后活动',140), @('Group','组',55), @('Cli','+CLI',55), @('Status','状态',90))) {
+    foreach ($spec in @(@('Open','开',45), @('Cwd','工作目录 / 会话 ID',570), @('Time','时间',140), @('Group','组',55), @('Cli','+CLI',55), @('Status','状态',90))) {
         if ($spec[0] -in @('Open', 'Cli')) { $column = New-Object System.Windows.Forms.DataGridViewCheckBoxColumn }
         else { $column = New-Object System.Windows.Forms.DataGridViewTextBoxColumn }
         $column.Name = $spec[0]
@@ -201,10 +267,15 @@ function Show-ResumeSessionPicker {
     $form.Controls.Add($grid)
     $state = @{
         Grid=$grid; RunningIds=$RunningIds; Rebuilding=$false; SelectionMode='default'
+        SortMode=$initialSortMode; Sessions=@($Sessions)
         DateGroups=@{}; NextGroup=0; Queue=$null; Control=$null; Worker=$null; Pending=$null; ScanError=$null
     }
     $form.Tag = $state
     Update-ResumePickerSessions -State $state -Sessions $Sessions
+    $sortChat.Add_CheckedChanged({
+        $state.SortMode = if ($sortChat.Checked) { 'chat' } else { 'activity' }
+        Update-ResumePickerSessions -State $state -Sessions $state.Sessions
+    })
     $grid.Add_CellValueChanged({
         param($sender, $eventArgs)
         if ($state.Rebuilding -or $eventArgs.RowIndex -lt 0 -or $eventArgs.ColumnIndex -ne 0) { return }

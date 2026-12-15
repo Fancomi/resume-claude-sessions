@@ -12,7 +12,7 @@ function isStaleSocket(socketPath) {
   });
 }
 
-async function startServer({ ipcHook, createTerminal, logger, tmpdir, uid }) {
+async function startServer({ ipcHook, workspaceRoots, windowFocused, createTerminal, logger, tmpdir, uid }) {
   const paths = pathsFor(ipcHook, { tmpdir, uid });
   fs.mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
   fs.chmodSync(paths.runtimeDir, 0o700);
@@ -24,8 +24,18 @@ async function startServer({ ipcHook, createTerminal, logger, tmpdir, uid }) {
   }
 
   const metadata = { version: 1, pid: process.pid, identity: paths.identity, ipcHookHash: paths.identity };
-  fs.writeFileSync(paths.metadataPath, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
-  fs.chmodSync(paths.metadataPath, 0o600);
+  if (Array.isArray(workspaceRoots)) metadata.workspaceRoots = workspaceRoots;
+  if (typeof windowFocused === 'boolean') metadata.focused = windowFocused;
+  const writeMetadata = () => {
+    fs.writeFileSync(paths.metadataPath, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
+    fs.chmodSync(paths.metadataPath, 0o600);
+  };
+  writeMetadata();
+  function updateMetadata(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    Object.assign(metadata, patch);
+    try { writeMetadata(); } catch (error) { logger?.error?.(`[resume-bridge] metadata update failed: ${error.message}`); }
+  }
 
   const openSockets = new Set();
   const server = net.createServer(socket => {
@@ -63,7 +73,7 @@ async function startServer({ ipcHook, createTerminal, logger, tmpdir, uid }) {
     fs.rmSync(paths.metadataPath, { force: true });
   }
 
-  return { close, paths };
+  return { close, updateMetadata, paths };
 }
 
 async function handleConnection(socket, createTerminal, logger) {

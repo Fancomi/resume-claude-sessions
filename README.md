@@ -78,7 +78,7 @@ Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Py
 
 Windows 选择窗口会先显示，优先读取近 3 天活动的会话（按文件时间判断，较早创建、最近才重新使用的会话也在其中），再在后台加载历史会话。加载期间可以操作和打开已显示的会话，界面底部会显示扫描进度。Codex 的 `-List` 和 `-AutoSelect` 会先扫描全部会话。
 
-列表按日期分组，组内按最后活动时间倒序排列，最近活跃的在最上面。Claude 的「最后活动」（各平台一致）取自会话文件里最后一条带 `timestamp` 的记录，而不是文件修改时间：Claude 会在文件末尾追加 `cost-state` 之类没有时间戳的记录，而且经常同时刷新多个会话的文件，只看修改时间会把排序带偏。
+列表按日期分组，组内按时间倒序排列，最近的排在最上面。默认排序依据是**最后一次聊天记录时间**（Claude 取 `user`/`assistant` 消息记录，Codex 取 `response_item` 的 `user`/`assistant` 消息，均忽略打开/挂机产生的 queue-operation、api-request、progress、cost-state 等记账记录），日期分组和各入口（macOS/Linux 的 TUI、GUI、print、Windows WinForms 选择器）完全统一。选择界面里可以通过「按最后聊天时间排序」复选框（TUI 按 `s`）切换回旧口径「最后活动」（Claude 为最后一条带 `timestamp` 的任意记录，无则文件修改时间；Codex 为 rollout 文件修改时间），也可以用 `RESUME_SORT=chat|activity` 固定默认值。
 
 每个 WezTerm 窗口单独启动一个 GUI 进程，窗口内的同组标签页仍然放在一起。Windows 默认会让同一 GUI 线程的多个窗口共享输入法上下文，分开进程可避免左右并排窗口相互覆盖候选框位置。旧启动器已经打开的窗口需保存工作后关闭，再双击对应的恢复入口。手动把标签页移到新窗口仍可能共用原进程。[Windows 输入法上下文文档](https://learn.microsoft.com/en-us/windows/win32/intl/input-context)
 
@@ -104,8 +104,8 @@ WezTerm 是首次下载的外部依赖：仓库只保存安装脚本和配置，
 仅 Claude。一次性安装并确认配对，之后每次带 `RESUME_FORCE_LAUNCH=auto` 运行即可：
 
 ```bash
-./scripts/install-comate-bridge.sh                      # 只安装扩展，不 reload 任何窗口
-# 之后等 Comate 自然重启一次，扩展才会激活
+./scripts/install-comate-bridge.sh                      # 一键安装：自动发现运行中的 idev/Comate 窗口，不 reload 任何窗口
+# idev 首次安装会自动激活；更新已装版本后重启扩展宿主即可
 
 ./scripts/pair-comate-bridge.sh --confirmed-current-window   # 确认当前窗口
 RESUME_FORCE_LAUNCH=auto bash resume-claude-sessions.sh      # 会话作为独立终端追加到该窗口
@@ -139,13 +139,13 @@ RESUME_FORCE_LAUNCH=auto bash resume-claude-sessions.sh      # 会话作为独�
 
 **TUI 快捷键**
 
-`↑↓` / `jk` 移动 · `←` 折叠日期组 · `→` 展开 · `f` 下翻页 · `b` 上翻页 · `[` `]` 跳日期组 · `空格` 勾选（在日期行上则整组切换）· `g` 改窗口组号 · `c` 切换 `+CLI` · `a` 全选 · `n` 全不选 · `/` 搜索路径 · `回车` 确认 · `q` 退出
+`↑↓` / `jk` 移动 · `←` 折叠日期组 · `→` 展开 · `f` 下翻页 · `b` 上翻页 · `[` `]` 跳日期组 · `空格` 勾选（在日期行上则整组切换）· `g` 改窗口组号 · `c` 切换 `+CLI` · `a` 全选 · `n` 全不选 · `s` 切换排序依据（最后聊天/最后活动）· `/` 搜索路径 · `回车` 确认 · `q` 退出
 
 翻页用 `f`/`b`，因此不依赖键盘上的 PageUp/PageDown。
 
 **GUI 操作**
 
-单击「开」列勾选 · 双击行切换勾选 · 双击「组」列改窗口组号 · 单击「+CLI」列 · 双击日期行切换整组 · 空格 / 回车 / Esc
+单击「开」列勾选 · 双击行切换勾选 · 双击「组」列改窗口组号 · 单击「+CLI」列 · 双击日期行切换整组 · 勾选/取消「按最后聊天时间排序」切换日期与排序依据 · 空格 / 回车 / Esc
 
 ## 启动方式
 
@@ -209,7 +209,7 @@ RESUME_FORCE_LAUNCH=auto ./resume-claude-sessions.sh
 
 Codex 版扫描 `$CODEX_HOME/sessions`（默认 `~/.codex/sessions`）下的 `rollout-*.jsonl`，从 `session_meta.payload` 读取会话 ID 和工作目录，用 `codex resume <id> --cd <目录>` 恢复。
 
-- 会话按日志最后修改日期分组，默认勾选最近日期；
+- 会话默认按最后聊天消息时间分组/排序（无聊天记录时回退日志文件和最后活动口径），默认勾选最近日期；可用 `RESUME_SORT=activity` 或选择器里的「按最后聊天时间排序」复选框切换；
 - 组 `0`（Windows 也可留空）= 独立窗口；其余正整数分组在 WezTerm 等支持标签页的终端中放进一个窗口；
 - 工作目录不存在、损坏日志和子代理会话默认跳过（`RESUME_INCLUDE_SUBAGENTS=1` 可包含子代理）；
 - 同一 ID 有多份 rollout 时取最新的一份；
@@ -252,9 +252,7 @@ Comate/VSCode 的 CLI 没有「向已打开的窗口创建集成终端并注入�
 
 隔离测试推翻了最初的设计假设：`VSCODE_IPC_HOOK_CLI` 更接近**终端级**标识，同一窗口内新建的终端会看到不同取值，因此不能用来识别「当前这个窗口」。正常启动路径**不再**依赖它做路由。
 
-改为一次性、用户显式确认的配对：把当前**唯一存活**的桥接 socket 绑定到扩展主机 PID 和期望的工作区根目录。
-
-在确认当前只打开了一个 Comate/VSCode 窗口（因而只有一个存活桥接 socket）后运行：
+改为一次性、用户显式确认的配对：把当前窗口的桥接 socket 绑定到扩展主机 PID 和期望的工作区根目录。idev 的扩展主机没有 `VSCODE_IPC_HOOK_CLI`，扩展会按工作区根目录和窗口聚焦状态路由，多个同名工作区窗口并存时会自动选当前聚焦窗口：
 
 ```bash
 ./scripts/pair-comate-bridge.sh --confirmed-current-window
@@ -276,7 +274,7 @@ Comate/VSCode 的 CLI 没有「向已打开的窗口创建集成终端并注入�
 - 工作区根目录与配对记录不一致
 - 绑定的 PID 已不是存活进程（例如 Comate 重启）
 - 绑定的 socket 路径或身份发生变化，或元数据权限/版本/身份校验失败
-- 当前存活的桥接 socket 数量不是恰好一个（0 个或多个都算歧义）
+- 当前工作区对应的存活桥接 socket 不是恰好一个（0 个或同工作区多个都算歧义；不同工作区窗口靠元数据里的 `workspaceRoots`/`focused` 区分）
 
 **发送之后不再回退**：一旦请求字节可能已经送达，客户端绝不重发，脚本也绝不新开窗口，以免产生重复终端。
 
@@ -298,7 +296,7 @@ Comate/VSCode 的 CLI 没有「向已打开的窗口创建集成终端并注入�
 ./scripts/install-comate-bridge.sh
 ```
 
-只执行 `--install-extension <vsix> --force`，绝不执行 `-n`、`-r`、`--reuse-window`、reload 或替换工作区。安装完成后扩展要等你**下一次自然重启 Comate** 才会激活；在那之前脚本会走安全的新窗口回退。
+只执行 `--install-extension <vsix> --force`，绝不执行 `-n`、`-r`、`--reuse-window`、reload 或替换工作区。脚本可以在任意 shell 里直接运行：如果当前不是 idev/Comate 集成终端（没有 `VSCODE_IPC_HOOK_CLI`），会自动从运行中的 idev 终端进程找回窗口连接。安装完成后不重载窗口；idev 首次安装会自动激活，更新版本后重启扩展宿主即可生效。`tools/install_all.sh` 的 `bridge` part 也接入了这个脚本。
 
 VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定时间戳、排序条目、闭合白名单），不包含测试、socket、元数据或用户设置；产物在 `dist/`，已忽略不提交。
 
@@ -326,6 +324,7 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 | `RESUME_FORCE_LAUNCH=print\|auto\|terminal\|vscode\|tmux\|seq` | 启动方式；Claude 默认 `print`，Codex 默认 `auto` |
 | `RESUME_PYBIN=/path/to/python` | 指定 Python（GUI、Codex 元数据读取） |
 | `RESUME_AUTO_SELECT=1` | 不弹界面，直接用默认勾选 |
+| `RESUME_SORT=chat\|activity` | 排序/日期依据：`chat`（默认，最后聊天记录时间）或 `activity`（旧口径：最后活动/文件时间）；GUI、TUI 与 Windows 选择器也可在界面里切换 |
 | `RESUME_DRY_RUN=1` | 只打印将要恢复的会话，不真正启动 |
 | `RESUME_VSCODE_FOLDER=<dir>` | 配对校验与新窗口回退使用的工作区根目录 |
 | `BRIDGE_TEST_POLL_SECONDS=<n>` | 隔离测试等待新 socket 的秒数（默认 20） |

@@ -82,6 +82,8 @@ class BridgeCandidate:
     socket_path: str
     metadata_path: str
     server_pid: int
+    workspace_roots: tuple[str, ...] | None = None
+    focused: bool | None = None
 
 
 PAIR_FILE_NAME = "paired-window.json"
@@ -162,12 +164,41 @@ def _load_candidate_at(identity: str, runtime_dir: str, timeout: float) -> Bridg
     if not _socket_accepts_connection(socket_path, timeout):
         return None
 
+    raw_roots = metadata.get("workspaceRoots")
+    workspace_roots = None
+    if isinstance(raw_roots, list) and all(isinstance(item, str) for item in raw_roots):
+        workspace_roots = tuple(os.path.realpath(item) for item in raw_roots)
+
     return BridgeCandidate(
         identity=identity,
         socket_path=socket_path,
         metadata_path=metadata_path,
         server_pid=pid,
+        workspace_roots=workspace_roots,
+        focused=metadata.get("focused") if isinstance(metadata.get("focused"), bool) else None,
     )
+
+
+def _workspace_matches(candidate: BridgeCandidate, canonical_workspace: str) -> bool:
+    """Whether a candidate serves ``canonical_workspace``.
+
+    Candidates from older extensions carry no workspaceRoots metadata and are
+    treated as matching (preserving the original single-window behavior).
+    idev candidates expose their window's folders, so multiple idev windows
+    can each run a bridge without making pairing ambiguous.
+    """
+    roots = candidate.workspace_roots
+    if roots is None:
+        return True
+    for root in roots:
+        if canonical_workspace == root:
+            return True
+        try:
+            if os.path.commonpath([canonical_workspace, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def discover_live_candidates(
@@ -222,13 +253,21 @@ def create_pairing(
     if not os.path.isdir(canonical_workspace):
         raise BridgeUnavailable(f"workspace root is not an existing directory: {canonical_workspace}")
 
-    candidates = discover_live_candidates(uid=uid, tmpdir=tmpdir)
+    candidates = [
+        candidate
+        for candidate in discover_live_candidates(uid=uid, tmpdir=tmpdir)
+        if _workspace_matches(candidate, canonical_workspace)
+    ]
     if len(candidates) == 0:
         raise BridgeUnavailable("no live bridge candidate found; cannot pair")
     if len(candidates) > 1:
-        raise BridgeUnavailable(
-            f"{len(candidates)} live bridge candidates found; pairing requires exactly one"
-        )
+        focused = [candidate for candidate in candidates if candidate.focused is True]
+        if len(focused) == 1:
+            candidates = focused
+        else:
+            raise BridgeUnavailable(
+                f"{len(candidates)} live bridge candidates found; pairing requires exactly one"
+            )
 
     candidate = candidates[0]
     runtime_dir = _runtime_dir_for(uid, tmpdir)
@@ -302,18 +341,27 @@ def resolve_pairing(
         )
 
     candidates = discover_live_candidates(uid=uid, tmpdir=tmpdir, timeout=timeout)
-    if len(candidates) != 1:
-        raise BridgeUnavailable(
-            f"expected exactly one live bridge candidate, found {len(candidates)}"
-        )
-
-    live = candidates[0]
+    if candidates and all(candidate.workspace_roots is None for candidate in candidates):
+        if len(candidates) != 1:
+            raise BridgeUnavailable(
+                f"expected exactly one live bridge candidate, found {len(candidates)}"
+            )
+        live = candidates[0]
+    else:
+        bound = [candidate for candidate in candidates if candidate.identity == identity]
+        if len(bound) != 1:
+            raise BridgeUnavailable(
+                f"expected exactly one live bridge candidate, found {len(bound)}"
+            )
+        live = bound[0]
     if live.identity != identity:
         raise BridgeUnavailable("live bridge identity no longer matches the pairing")
     if live.socket_path != bound_socket_path:
         raise BridgeUnavailable("live bridge socket path no longer matches the pairing")
     if live.server_pid != bound_server_pid:
         raise BridgeUnavailable("live bridge server PID no longer matches the pairing (host restarted)")
+    if not _workspace_matches(live, canonical_workspace):
+        raise BridgeUnavailable("live bridge is bound to a different workspace root")
 
     return live
 

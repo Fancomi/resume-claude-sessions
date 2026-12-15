@@ -2,6 +2,7 @@
 """Read local Codex rollout metadata without changing any session files."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import uuid
 
 
 SESSION_ID_SUFFIX = re.compile(r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$")
+TAIL_CHUNK_BYTES = 256 * 1024
 
 
 def is_subagent(source):
@@ -19,6 +21,82 @@ def is_subagent(source):
     if isinstance(source, dict):
         return any(str(key).lower().replace("_", "") == "subagent" for key in source)
     return False
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def is_chat_record(record):
+    """Only real user/assistant chat messages count as chat activity."""
+    record_type = record.get("type")
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
+    if record_type == "response_item":
+        return payload.get("type") == "message" and payload.get("role") in ("user", "assistant")
+    if record_type == "event_msg":
+        return payload.get("type") in ("user_message", "agent_message")
+    return False
+
+
+def read_last_chat_time(path):
+    """Scan backwards for the last user/assistant message timestamp."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            position = stream.tell()
+            leftover = b""
+            while position > 0:
+                take = min(TAIL_CHUNK_BYTES, position)
+                position -= take
+                stream.seek(position)
+                data = stream.read(take) + leftover
+                lines = data.split(b"\n")
+                if position > 0:
+                    leftover = lines.pop(0)
+                else:
+                    leftover = b""
+                for raw in reversed(lines):
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        record = json.loads(raw.decode("utf-8", errors="replace"))
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(record, dict) or not is_chat_record(record):
+                        continue
+                    stamp = record.get("timestamp")
+                    if not stamp and isinstance(record.get("payload"), dict):
+                        stamp = record["payload"].get("timestamp")
+                    parsed = parse_timestamp(stamp)
+                    if parsed is not None:
+                        return parsed
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def sort_mode_from_env():
+    return "activity" if os.environ.get("RESUME_SORT") == "activity" else "chat"
+
+
+def effective_time(session, sort_mode):
+    if sort_mode == "activity":
+        return session["last_seen"]
+    return session.get("last_chat", session["last_seen"])
 
 
 def read_session(path, include_subagents=False):
@@ -49,11 +127,14 @@ def read_session(path, include_subagents=False):
                 cwd = meta.get("cwd")
                 if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
                     return None
+                modified = path.stat().st_mtime
+                last_chat = read_last_chat_time(path)
                 return {
                     "id": session_id,
                     "cwd": cwd,
                     "name": Path(cwd).name or cwd,
-                    "last_seen": path.stat().st_mtime,
+                    "last_seen": modified,
+                    "last_chat": last_chat if last_chat is not None else modified,
                 }
     except (OSError, ValueError):
         # A deleted, unreadable, malformed, or incomplete rollout must not hide the others.
@@ -61,7 +142,7 @@ def read_session(path, include_subagents=False):
     return None
 
 
-def discover_sessions(root, include_subagents=False):
+def discover_sessions(root, include_subagents=False, sort_mode=None):
     sessions = {}
     for path in Path(root).rglob("*.jsonl"):
         session = read_session(path, include_subagents)
@@ -70,7 +151,9 @@ def discover_sessions(root, include_subagents=False):
         previous = sessions.get(session["id"])
         if previous is None or session["last_seen"] > previous["last_seen"]:
             sessions[session["id"]] = session
-    return sorted(sessions.values(), key=lambda s: (-s["last_seen"], s["id"]))
+    if sort_mode is None:
+        sort_mode = sort_mode_from_env()
+    return sorted(sessions.values(), key=lambda s: (-effective_time(s, sort_mode), s["id"]))
 
 
 def main():
@@ -85,7 +168,12 @@ def main():
     sessions = discover_sessions(args.root, args.include_subagents)
     if args.format == "nul":
         for session in sessions:
-            fields = (str(int(session["last_seen"])), session["id"], session["cwd"])
+            fields = (
+                str(int(session.get("last_chat", session["last_seen"]))),
+                str(int(session["last_seen"])),
+                session["id"],
+                session["cwd"],
+            )
             sys.stdout.buffer.write(("\0".join(fields) + "\0").encode("utf-8"))
     else:
         # ensure_ascii also works in Windows consoles with a legacy code page.

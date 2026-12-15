@@ -9,32 +9,32 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts\wezterm.ps1')
 . (Join-Path $PSScriptRoot 'scripts\session-picker.ps1')
 
-function Get-ClaudeTranscriptActivity([System.IO.FileInfo]$File) {
-    # Claude appends records without a timestamp (cost-state and similar bookkeeping) at the end
-    # of a transcript, often for several sessions at once, so the file's LastWriteTime drifts
-    # away from real activity. Sort and display by the last record that does carry a timestamp.
-    $stream = $null
-    try {
-        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
-        $stream = [System.IO.File]::Open($File.FullName, 'Open', 'Read', $share)
-        $size = $stream.Length
-        if ($size -le 0) { return }
-        $take = [Math]::Min($size, 65536)
-        $stream.Seek($size - $take, 'Begin') | Out-Null
-        $buffer = New-Object byte[] $take
-        $read = $stream.Read($buffer, 0, $take)
-        $lines = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read).Split("`n")
-        for ($index = $lines.Count - 1; $index -ge 0; $index--) {
-            if ($lines[$index] -match '"timestamp":"([^"]+)"') {
-                $parsed = [DateTimeOffset]::Parse($matches[1], [Globalization.CultureInfo]::InvariantCulture)
-                return $parsed.LocalDateTime
-            }
+function Get-ClaudeTranscriptTimes([System.IO.FileInfo]$File) {
+    # Chat time = last actual user/assistant message record. Activity keeps the
+    # old meaning (last record carrying any timestamp). Bookkeeping appended by
+    # opening/idling a session must not move it up the list.
+    $times = [pscustomobject]@{ Chat=$null; Activity=$null }
+    $lines = @(Read-ResumeTailLines -File $File -MaxBytes 4194304)
+    for ($index = $lines.Count - 1; $index -ge 0; $index--) {
+        $line = $lines[$index]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $isChat = $false
+        if ($line -match '(?<!\\)"type"\s*:\s*"(?:user|assistant)"') {
+            try {
+                $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($record.type -in @('user', 'assistant')) { $isChat = $true }
+            } catch { $isChat = $false }
         }
-    } catch {
-        # Unreadable tails fall back to the file timestamp.
-    } finally {
-        if ($null -ne $stream) { $stream.Dispose() }
+        if ($line -match '"timestamp"\s*:\s*"([^"]+)"') {
+            try {
+                $parsed = [DateTimeOffset]::Parse($matches[1], [Globalization.CultureInfo]::InvariantCulture).LocalDateTime
+            } catch { continue }
+            if ($null -eq $times.Activity) { $times.Activity = $parsed }
+            if ($isChat -and $null -eq $times.Chat) { $times.Chat = $parsed }
+            if ($null -ne $times.Chat -and $null -ne $times.Activity) { break }
+        }
     }
+    return $times
 }
 
 function Get-ClaudeSessionFile([System.IO.FileInfo]$File) {
@@ -53,9 +53,11 @@ function Get-ClaudeSessionFile([System.IO.FileInfo]$File) {
             if ($cwd -isnot [string] -or -not $cwd) { continue }
             if (-not (Test-Path -LiteralPath $cwd -PathType Container)) { return }
             $name = Split-Path -Path $cwd -Leaf
-            $activity = Get-ClaudeTranscriptActivity $File
+            $times = Get-ClaudeTranscriptTimes $File
+            $activity = if ($null -ne $times.Activity) { $times.Activity } else { $File.LastWriteTime }
+            $chat = if ($null -ne $times.Chat) { $times.Chat } else { $File.LastWriteTime }
             return [pscustomobject]@{
-                Id=$File.BaseName; Cwd=$cwd; Name=$(if ($name) { $name } else { $cwd }); LastSeen=$(if ($null -ne $activity) { $activity } else { $File.LastWriteTime })
+                Id=$File.BaseName; Cwd=$cwd; Name=$(if ($name) { $name } else { $cwd }); LastSeen=$activity; LastChat=$chat; LastActivity=$activity
             }
         }
     } catch {
