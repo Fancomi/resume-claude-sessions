@@ -155,6 +155,76 @@ day_label() {
   elif [ -n "$yday" ] && [ "$d" = "$yday" ]; then echo "昨天  ($d)"
   else echo "$d"; fi
 }
+# --- terminal-width helpers (CJK-aware, pure bash) ---------------------------
+REPLY_CW=1
+codepoint_width() {
+  local cp="$1"
+  if (( cp >= 0x1100 && (cp <= 0x115F || (cp >= 0x2E80 && cp <= 0xA4CF) \
+      || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) \
+      || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) \
+      || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF)) )); then
+    REPLY_CW=2
+  else
+    REPLY_CW=1
+  fi
+}
+text_width() {
+  local s="$1" i ch cp w=0
+  case "$s" in ""|*[!-~]*) ;; *) printf '%s' "${#s}"; return;; esac
+  for ((i=0;i<${#s};i++)); do
+    ch="${s:i:1}"
+    printf -v cp '%d' "'$ch" 2>/dev/null || cp=63
+    codepoint_width "$cp"
+    w=$((w + REPLY_CW))
+  done
+  printf '%s' "$w"
+}
+fit_text() {   # truncate to at most $2 display columns (prefix kept)
+  local s="$1" max="$2" i ch cp w=0 out=""
+  [ "$max" -le 0 ] && return 0
+  case "$s" in "" ) return 0;; *[!-~]*) ;; *) printf '%s' "${s:0:$max}"; return 0;; esac
+  for ((i=0;i<${#s};i++)); do
+    ch="${s:i:1}"
+    printf -v cp '%d' "'$ch" 2>/dev/null || cp=63
+    codepoint_width "$cp"
+    if (( w + REPLY_CW > max )); then
+      (( max - w >= 1 )) && out+="…"
+      break
+    fi
+    out+="$ch"; w=$((w + REPLY_CW))
+  done
+  printf '%s' "$out"
+}
+fit_text_tail() {   # keep the tail, prefixing "..." / "…" when truncated
+  local s="$1" max="$2" i ch cp w=0 out="" budget total
+  [ "$max" -le 0 ] && return 0
+  case "$s" in "") return 0;; *[!-~]*) ;; *)
+    if [ "${#s}" -le "$max" ]; then printf '%s' "$s"; return 0; fi
+    if [ "$max" -le 3 ]; then printf '%s' "${s:${#s}-$max}"; else printf '...%s' "${s:${#s}-$((max-3))}"; fi
+    return 0 ;;
+  esac
+  total="$(text_width "$s")"
+  if [ "$total" -le "$max" ]; then printf '%s' "$s"; return 0; fi
+  budget=$((max - 1))
+  [ "$budget" -lt 0 ] && budget=0
+  for ((i=${#s}-1;i>=0;i--)); do
+    ch="${s:i:1}"
+    printf -v cp '%d' "'$ch" 2>/dev/null || cp=63
+    codepoint_width "$cp"
+    if (( w + REPLY_CW > budget )); then break; fi
+    out="$ch$out"; w=$((w + REPLY_CW))
+  done
+  if [ "$budget" -ge 1 ]; then printf '…%s' "$out"; else printf '%s' "$out"; fi
+}
+shorten_home() {
+  local s="$1"
+  case "$s" in
+    "${HOME:-/nonexistent}") printf '~' ;;
+    "${HOME:-/nonexistent}"/*) printf '~/%s' "${s#"${HOME:-/nonexistent}"/}" ;;
+    *) printf '%s' "$s" ;;
+  esac
+}
+
 find_python() {   # echo first python >= 3.8 (for the Codex metadata reader)
   local candidate resolved
   for candidate in "${RESUME_PYBIN:-}" python3 python; do
@@ -441,14 +511,28 @@ select_tui() {
   TUI_DREW=1
   trap 'tput cnorm 2>/dev/null || true' RETURN
 
-  term_rows() { local n; n="$(tput lines 2>/dev/null || echo 24)"; [ "$n" -ge 6 ] || n=24; echo "$n"; }
+  term_rows() { local n; n="$(tput lines 2>/dev/null || echo "${LINES:-24}")"; [[ "$n" =~ ^[0-9]+$ ]] || n=24; [ "$n" -ge 1 ] || n=24; echo "$n"; }
+  term_cols() { local n; n="$(tput cols 2>/dev/null || echo "${COLUMNS:-80}")"; [[ "$n" =~ ^[0-9]+$ ]] || n=80; [ "$n" -ge 10 ] || n=80; echo "$n"; }
+  calc_vis() {
+    local lines header_n vis
+    lines="$(term_rows)"
+    if [ "$lines" -ge 6 ]; then header_n=3; else header_n=1; fi
+    vis=$((lines - header_n - 2))
+    [ "$vis" -lt 1 ] && vis=1
+    echo "$vis"
+  }
 
   draw() {
-    local lines vis top bot r item si mark grp cli hd fold
+    local lines cols limit header_n vis top bot r item si mark mark_plain mark_node grp grp_pad cli_plain cli_node cli_c hd fold
+    local path path_max row_text tm title h1 h2 status_line
     if [ "$SORT_MODE" = "activity" ]; then sort_name="最后活动"; else sort_name="最后聊天"; fi
     lines="$(term_rows)"
-    vis=$((lines - 5))                       # reserve: title + 2 hint lines + status + prompt safety
-    [ "$vis" -lt 3 ] && vis=3
+    cols="$(term_cols)"
+    limit=$((cols - 1))                      # one spare column avoids pending-wrap
+    [ "$limit" -lt 10 ] && limit=10
+    if [ "$lines" -ge 6 ]; then header_n=3; else header_n=1; fi
+    vis=$((lines - header_n - 2))            # reserve header + status + prompt safety
+    [ "$vis" -lt 1 ] && vis=1
     # keep cursor within [off, off+vis)
     [ "$cur" -lt "$off" ] && off="$cur"
     [ "$cur" -ge $((off+vis)) ] && off=$((cur-vis+1))
@@ -456,36 +540,106 @@ select_tui() {
     top="$off"; bot=$((off+vis)); [ "$bot" -gt "$nrows" ] && bot="$nrows"
 
     # Flicker-free: home the cursor and clear each line as we overwrite it
-    # (\033[K), then clear anything left below (\033[J). Never full-clear.
+    # (\033[K), then clear anything left below (\033[J). Every line is fitted
+    # to the terminal width so nothing wraps/scrolls the full-screen view.
     printf '\033[H'
-    printf "\033[1m %s 会话 · 按日期分组\033[0m\033[K\n" "$PROVIDER_LABEL"
-    printf " \033[2m↑↓/jk 移动 · ←折叠 →展开 · f 下翻页 b 上翻页 · [ ] 上/下一日期\033[0m\033[K\n"
-    printf " \033[2m空格勾选 · g 设窗口组 · c 加CLI标签 · a 全选 n 全不选 · s 排序 · / 搜索 · 回车确认 · q 退出\033[0m\033[K\n"
+    if [ "$header_n" -eq 3 ]; then
+      title=" $PROVIDER_LABEL 会话 · 按日期分组"
+      printf "\033[1m%s\033[0m\033[K\n" "$(fit_text "$title" "$limit")"
+      if [ "$limit" -ge 92 ]; then
+        h1=" ↑↓/jk 移动 · ←折叠 →展开 · f 下翻页 b 上翻页 · [ ] 上/下一日期"
+        h2=" 空格勾选 · g 设窗口组 · c 加CLI标签 · a 全选 n 全不选 · s 排序 · / 搜索 · 回车确认 · q 退出"
+      elif [ "$limit" -ge 58 ]; then
+        h1=" ↑↓ 移动 · ←→ 折叠 · f/b 翻页 · [ ] 日期"
+        h2=" 空格 选 · g 组 · c CLI · a/n 全/无 · s 排序 · / 搜 · ⏎ 确认 · q 退"
+      else
+        h1=" ↑↓ ←→ f/b [ ]"
+        h2=" 空格 g c s / a n ⏎ q"
+      fi
+      printf "\033[2m%s\033[0m\033[K\n" "$(fit_text "$h1" "$limit")"
+      printf "\033[2m%s\033[0m\033[K\n" "$(fit_text "$h2" "$limit")"
+    else
+      printf "\033[1m%s\033[0m\033[K\n" "$(fit_text " $PROVIDER_LABEL · s排序 ⏎确认 q退出" "$limit")"
+    fi
     for ((r=top;r<bot;r++)); do
       item="${rows[$r]}"
       if [ "${item:0:2}" = "H:" ]; then
         hd="${item:2}"
         is_collapsed "$hd" && fold="▶" || fold="▼"
-        [ "$(group_all_checked_in_date "$hd")" = "1" ] && mark="[\033[32m✔\033[0m]" || mark="[ ]"
-        if [ "$r" -eq "$cur" ]; then printf "\033[7m %s %b %s \033[0m\033[K\n" "$fold" "$mark" "$(day_label "$hd")"
-        else printf " \033[36m%s\033[0m %b \033[36m%s\033[0m\033[K\n" "$fold" "$mark" "$(day_label "$hd")"; fi
+        [ "$(group_all_checked_in_date "$hd")" = "1" ] && mark_plain="[✓]" || mark_plain="[ ]"
+        hd="$(fit_text "$(day_label "$hd")" $((limit - 7)))"
+        if [ "$r" -eq "$cur" ]; then
+          printf "\033[7m %s %s %s\033[0m\033[K\n" "$fold" "$mark_plain" "$hd"
+        else
+          [ "$mark_plain" = "[✓]" ] && mark_node="\033[32m$mark_plain\033[0m" || mark_node="$mark_plain"
+          printf " \033[36m%s\033[0m %b \033[36m%s\033[0m\033[K\n" "$fold" "$mark_node" "$hd"
+        fi
       else
         si="$item"
-        [ "${sel_checked[$si]}" = "1" ] && mark="[\033[32m✔\033[0m]" || mark="[ ]"
+        [ "${sel_checked[$si]}" = "1" ] && mark_plain="[✓]" || mark_plain="[ ]"
         grp="G${sel_group[$si]}"
-        [ "${sel_cli[$si]}" = "1" ] && cli="\033[33m+CLI\033[0m" || cli="    "
-        if [ "$r" -eq "$cur" ]; then printf "\033[7m   %b %-4s %b %s  %s \033[0m\033[K\n" "$mark" "$grp" "$cli" "${sel_time[$si]}" "${sel_cwd[$si]}"
-        else printf "   %b \033[2m%-4s\033[0m %b %s  %s\033[K\n" "$mark" "$grp" "$cli" "${sel_time[$si]}" "${sel_cwd[$si]}"; fi
+        [ "${sel_cli[$si]}" = "1" ] && cli_plain="+CLI" || cli_plain="    "
+        tm="${sel_time[$si]}"
+        path="$(shorten_home "${sel_cwd[$si]}")"
+        if [ "$limit" -ge 46 ]; then
+          grp_pad="$(fit_text "$grp" 4)"
+          while [ "${#grp_pad}" -lt 4 ]; do grp_pad+=" "; done
+          path_max=$((limit - 30))
+          path="$(fit_text_tail "$path" "$path_max")"
+          row_text="   $mark_plain $grp_pad $cli_plain $tm  $path"
+          if [ "$r" -eq "$cur" ]; then
+            printf "\033[7m%s\033[0m\033[K\n" "$row_text"
+          else
+            [ "$mark_plain" = "[✓]" ] && mark_node="\033[32m$mark_plain\033[0m" || mark_node="$mark_plain"
+            [ "${sel_cli[$si]}" = "1" ] && cli_node="\033[33m+CLI\033[0m" || cli_node="$cli_plain"
+            printf "   %b \033[2m%s\033[0m %b %s  %s\033[K\n" "$mark_node" "$grp_pad" "$cli_node" "$tm" "$path"
+          fi
+        elif [ "$limit" -ge 30 ]; then
+          grp_pad="$(fit_text "$grp" 3)"
+          while [ "${#grp_pad}" -lt 3 ]; do grp_pad+=" "; done
+          [ "${sel_cli[$si]}" = "1" ] && cli_c="+" || cli_c=" "
+          path_max=$((limit - 23))
+          path="$(fit_text_tail "$path" "$path_max")"
+          row_text=" $mark_plain $grp_pad $cli_c $tm $path"
+          if [ "$r" -eq "$cur" ]; then
+            printf "\033[7m%s\033[0m\033[K\n" "$row_text"
+          else
+            [ "$mark_plain" = "[✓]" ] && mark_node="\033[32m$mark_plain\033[0m" || mark_node="$mark_plain"
+            printf " %b \033[2m%s\033[0m %s %s %s\033[K\n" "$mark_node" "$grp_pad" "$cli_c" "$tm" "$path"
+          fi
+        else
+          path_max=$((limit - 17))
+          if [ "$path_max" -lt 1 ]; then
+            row_text="$(fit_text " $mark_plain $(shorten_home "${sel_cwd[$si]}")" "$limit")"
+            if [ "$r" -eq "$cur" ]; then printf "\033[7m%s\033[0m\033[K\n" "$row_text"
+            else printf "%s\033[K\n" "$row_text"; fi
+            continue
+          fi
+          path="$(fit_text_tail "$path" "$path_max")"
+          row_text=" $mark_plain $tm $path"
+          if [ "$r" -eq "$cur" ]; then
+            printf "\033[7m%s\033[0m\033[K\n" "$row_text"
+          else
+            [ "$mark_plain" = "[✓]" ] && mark_node="\033[32m$mark_plain\033[0m" || mark_node="$mark_plain"
+            printf " %b %s %s\033[K\n" "$mark_node" "$tm" "$path"
+          fi
+        fi
       fi
     done
     local shown=$((bot-top)) nsel=0 i
     for ((i=0;i<total;i++)); do [ "${sel_checked[$i]}" = "1" ] && nsel=$((nsel+1)); done
-    printf " \033[2m[%d-%d/%d 行 · 已选 %d · 排序:%s(s切换)]  相同 G 号=合并到一个窗口的多个标签页\033[0m\033[K\n" \
-      $((top+1)) "$bot" "$nrows" "$nsel" "$sort_name"
+    if [ "$limit" -ge 74 ]; then
+      status_line=" [$((top+1))-$bot/$nrows 行 · 已选 $nsel · 排序:$sort_name(s切换)]  相同 G 号=合并到一个窗口的多个标签页"
+    elif [ "$limit" -ge 44 ]; then
+      status_line=" [$((top+1))-$bot/$nrows · 选$nsel · $sort_name(s)] G=同窗口标签"
+    else
+      status_line=" [$((top+1))-$bot/$nrows 选$nsel $sort_name]"
+    fi
+    printf "\033[2m%s\033[0m\033[K\n" "$(fit_text "$status_line" "$limit")"
     printf '\033[J'                          # erase anything below the status line
   }
   move() { local dir="$1"; cur=$((cur+dir)); [ "$cur" -lt 0 ] && cur=0; [ "$cur" -ge "$nrows" ] && cur=$((nrows-1)); }
-  page() { local lines vis; lines="$(term_rows)"; vis=$((lines-5)); [ "$vis" -lt 3 ] && vis=3; move $(( $1 * vis )); }
+  page() { local vis; vis="$(calc_vis)"; move $(( $1 * vis )); }
   # jump to next/prev date header
   jump_hdr() { local dir="$1" i="$cur"; while :; do i=$((i+dir)); [ "$i" -lt 0 ] && return; [ "$i" -ge "$nrows" ] && return; case "${rows[$i]}" in H:*) cur="$i"; return;; esac; done; }
   fold_current() {   # ← : collapse the date group the cursor is in
