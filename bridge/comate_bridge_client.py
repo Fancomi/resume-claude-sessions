@@ -229,6 +229,50 @@ def discover_live_candidates(
     return candidates
 
 
+def _canonical_root(root: str) -> str:
+    real = os.path.realpath(root)
+    return real.rstrip(os.sep) or os.sep
+
+
+def _path_under_root(path: str, root: str) -> bool:
+    path_real = os.path.realpath(path)
+    root_real = _canonical_root(root)
+    if path_real == root_real:
+        return True
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    return path_real.startswith(prefix)
+
+
+def detect_workspace_root(
+    candidates: Sequence[BridgeCandidate] | None = None, cwd: str | None = None
+) -> str | None:
+    """Best-effort current idev/VSCode window workspace root.
+
+    Prefers the uniquely focused bridge window, then matches the current
+    working directory against candidates' workspaceRoots. Returns None when
+    ambiguous or when no bridge metadata carries workspace roots.
+    """
+    if candidates is None:
+        candidates = discover_live_candidates()
+    with_roots = [candidate for candidate in candidates if candidate.workspace_roots]
+    if not with_roots:
+        return None
+    cwd_real = os.path.realpath(cwd or os.getcwd())
+    focused = [candidate for candidate in with_roots if candidate.focused is True]
+    pool = focused if len(focused) == 1 else with_roots
+    containing: list[str] = []
+    for candidate in pool:
+        for root in candidate.workspace_roots or ():
+            if _path_under_root(cwd_real, root):
+                containing.append(_canonical_root(root))
+    unique = sorted(set(containing))
+    if len(unique) == 1:
+        return unique[0]
+    if not unique and len(pool) == 1 and len(pool[0].workspace_roots or ()) == 1:
+        return _canonical_root(pool[0].workspace_roots[0])
+    return None
+
+
 def create_pairing(
     workspace_root: str, *, confirmed: bool, uid: int | None = None, tmpdir: str | None = None
 ) -> dict:
@@ -707,6 +751,14 @@ def _cli_probe_paired(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cli_detect_workspace_root(args: argparse.Namespace) -> int:
+    root = detect_workspace_root(cwd=getattr(args, "cwd", None))
+    if not root:
+        return EXIT_UNAVAILABLE
+    print(root)
+    return EXIT_OK
+
+
 def _cli_send_input0(args: argparse.Namespace) -> int:
     paired_workspace = getattr(args, "paired_workspace", None)
     test_mode = getattr(args, "test_mode", False)
@@ -821,6 +873,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     probe_paired_parser.add_argument("--workspace-root", required=True)
     probe_paired_parser.set_defaults(handler=_cli_probe_paired)
+
+    detect_parser = subparsers.add_parser(
+        "detect-workspace-root",
+        help="print the workspace root of the focused live idev/VSCode bridge window, if unambiguous",
+    )
+    detect_parser.add_argument("--cwd", default=None)
+    detect_parser.set_defaults(handler=_cli_detect_workspace_root)
 
     send_parser = subparsers.add_parser(
         "send-input0", help="read NUL-delimited terminal records from stdin and request their creation"

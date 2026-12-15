@@ -23,6 +23,7 @@ HELPER = ROOT / "codex_sessions.py"
 
 sys.path.insert(0, str(ROOT))
 import codex_sessions  # noqa: E402
+from bridge.comate_bridge_client import BridgeCandidate, detect_workspace_root  # noqa: E402
 
 
 def local_label(iso_utc):
@@ -119,6 +120,28 @@ class ClaudeSortTimeTests(unittest.TestCase):
         self.assertIn("[%s]" % time.strftime("%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                       result.stdout)
 
+    def test_claude_only_under_filters_by_directory_boundary(self):
+        scope = self.root / "scope"
+        inside = scope / "project"
+        sibling = self.root / "scope2" / "project"
+        inside.mkdir(parents=True)
+        sibling.mkdir(parents=True)
+        self.write_session(session_id("1"), [
+            {"type": "user", "cwd": str(inside), "timestamp": "2026-12-01T10:00:00.000Z"},
+        ])
+        self.write_session(session_id("2"), [
+            {"type": "user", "cwd": str(sibling), "timestamp": "2026-12-02T10:00:00.000Z"},
+        ])
+        result = self.run_launcher({
+            "RESUME_ONLY_UNDER": str(scope),
+            "RESUME_AUTO_SELECT": "0",
+            "RESUME_FORCE_SELECT": "tui",
+            "RESUME_FORCE_LAUNCH": "print",
+        })
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn(str(inside), result.stderr)
+        self.assertNotIn(str(sibling), result.stderr)
+
 
 @unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
 class CodexSortTimeTests(unittest.TestCase):
@@ -179,6 +202,83 @@ class CodexSortTimeTests(unittest.TestCase):
         self.assertEqual(int(fields[0]), int(dt.datetime.fromisoformat(
             "2026-12-01T10:01:00+00:00").timestamp()))
         self.assertGreater(int(fields[1]), int(fields[0]))
+
+
+@unittest.skipIf(os.name == "nt", "requires bash and POSIX tools")
+class CodexScopeFilterTests(unittest.TestCase):
+    def test_codex_only_under_filters_realpath_prefix(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        home = root / "codex"
+        sessions = home / "sessions"
+        sessions.mkdir(parents=True)
+        inside = root / "scope" / "work"
+        sibling = root / "scope2" / "work"
+        inside.mkdir(parents=True)
+        sibling.mkdir(parents=True)
+        for digit, cwd in (("6", inside), ("7", sibling)):
+            identifier = session_id(digit)
+            folder = sessions / "2026" / "12" / "01"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / ("rollout-2026-12-01T10-00-00-%s.jsonl" % identifier)
+            path.write_text(compact({
+                "type": "session_meta",
+                "payload": {"id": identifier, "cwd": str(cwd)},
+            }) + "\n", encoding="utf-8")
+        old = os.environ.get("RESUME_ONLY_UNDER")
+        os.environ["RESUME_ONLY_UNDER"] = str(root / "scope")
+        try:
+            found = codex_sessions.discover_sessions(sessions)
+        finally:
+            if old is None:
+                os.environ.pop("RESUME_ONLY_UNDER", None)
+            else:
+                os.environ["RESUME_ONLY_UNDER"] = old
+        self.assertEqual([s["id"] for s in found], [session_id("6")])
+
+
+class WorkspaceAutoDetectTests(unittest.TestCase):
+    def candidate(self, identity, root, focused=None):
+        return BridgeCandidate(
+            identity=identity,
+            socket_path="/tmp/%s.sock" % identity,
+            metadata_path="/tmp/%s.json" % identity,
+            server_pid=1,
+            workspace_roots=(str(root),),
+            focused=focused,
+        )
+
+    def test_prefers_focused_candidate_among_multiple_windows(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        a = root / "a"
+        b = root / "b"
+        a.mkdir()
+        b.mkdir()
+        candidates = [
+            self.candidate("one", a, focused=False),
+            self.candidate("two", b, focused=True),
+        ]
+        self.assertEqual(detect_workspace_root(candidates, cwd=str(root)), str(b.resolve()))
+
+    def test_matches_cwd_when_no_single_focused_and_ambiguous(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        a = root / "a"
+        b = root / "b"
+        (a / "sub").mkdir(parents=True)
+        b.mkdir()
+        candidates = [
+            self.candidate("one", a, focused=False),
+            self.candidate("two", b, focused=False),
+        ]
+        self.assertEqual(detect_workspace_root(candidates, cwd=str(a / "sub")), str(a.resolve()))
+        outside = root / "outside"
+        outside.mkdir()
+        self.assertIsNone(detect_workspace_root(candidates, cwd=str(outside)))
 
 
 if __name__ == "__main__":

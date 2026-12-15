@@ -284,6 +284,52 @@ case "$SORT_MODE" in
   *) echo "Unknown RESUME_SORT: $SORT_MODE (expected chat or activity)" >&2; exit 2 ;;
 esac
 
+# Optional scope filter: only show sessions whose cwd is inside this directory
+# (inclusive, realpath-normalized). Explicit RESUME_ONLY_UNDER wins (set it to
+# empty string to disable filtering). When unset inside an idev/VSCode terminal,
+# auto-detect the focused window's workspace root from bridge metadata.
+ONLY_UNDER=""
+if [ -n "${RESUME_ONLY_UNDER+x}" ]; then
+  ONLY_UNDER="${RESUME_ONLY_UNDER}"
+elif [ "${RESUME_ONLY_UNDER_AUTO:-1}" != "0" ] \
+     && { [ -n "${VSCODE_IPC_HOOK_CLI:-}" ] || [ "${TERM_PROGRAM:-}" = "vscode" ] || [ -n "${VSCODE_GIT_ASKPASS_NODE:-}" ]; }; then
+  detect_py="$(find_python 2>/dev/null || true)"
+  if [ -n "$detect_py" ] && [ -f "$SCRIPT_DIR/bridge/comate_bridge_client.py" ]; then
+    ONLY_UNDER="$("$detect_py" "$SCRIPT_DIR/bridge/comate_bridge_client.py" detect-workspace-root 2>/dev/null || true)"
+  fi
+  if [ -z "$ONLY_UNDER" ] && [ -n "${RESUME_VSCODE_FOLDER:-}" ] && [ -d "${RESUME_VSCODE_FOLDER:-}" ]; then
+    ONLY_UNDER="$RESUME_VSCODE_FOLDER"
+  fi
+fi
+ONLY_LABEL=""
+if [ -n "$ONLY_UNDER" ]; then
+  [ -d "$ONLY_UNDER" ] || { echo "RESUME_ONLY_UNDER is not a directory: $ONLY_UNDER" >&2; exit 2; }
+  if command -v realpath >/dev/null 2>&1; then
+    ONLY_UNDER="$(realpath "$ONLY_UNDER" 2>/dev/null || printf '%s' "$ONLY_UNDER")"
+  else
+    ONLY_UNDER="$(cd "$ONLY_UNDER" 2>/dev/null && pwd || printf '%s' "$ONLY_UNDER")"
+  fi
+  while [ "$ONLY_UNDER" != "/" ] && [ "${ONLY_UNDER%/}" != "$ONLY_UNDER" ]; do ONLY_UNDER="${ONLY_UNDER%/}"; done
+  export RESUME_ONLY_UNDER="$ONLY_UNDER"
+  ONLY_NAME="$(basename "$ONLY_UNDER")"; [ -n "$ONLY_NAME" ] || ONLY_NAME="$ONLY_UNDER"
+  ONLY_LABEL=" · 仅 $ONLY_NAME"
+  [ -n "${GUI_TITLE:-}" ] && GUI_TITLE="${GUI_TITLE}${ONLY_LABEL}"
+fi
+path_under_scope() {   # $1 path -> 0 when inside RESUME_ONLY_UNDER (or filter unset)
+  [ -z "$ONLY_UNDER" ] && return 0
+  local p="$1" rp
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  case "$p" in
+    "$ONLY_UNDER"|"$ONLY_UNDER"/*) return 0 ;;
+  esac
+  rp="$(realpath "$p" 2>/dev/null || printf '%s' "$p")"
+  while [ "$rp" != "/" ] && [ "${rp%/}" != "$rp" ]; do rp="${rp%/}"; done
+  case "$rp" in
+    "$ONLY_UNDER"|"$ONLY_UNDER"/*) return 0 ;;
+  esac
+  return 1
+}
+
 # parallel arrays indexed by session number
 sel_id=(); sel_cwd=(); sel_name=(); sel_date=(); sel_time=()
 sel_checked=(); sel_group=(); sel_cli=()
@@ -320,13 +366,14 @@ discover_claude() {
   while IFS= read -r -d '' f; do
     case "${f#"$PROJECTS_ROOT"}" in */subagents/*) continue;; esac
     cwd="$(first_cwd "$f")"; [ -z "$cwd" ] && continue; [ -d "$cwd" ] || continue
+    path_under_scope "$cwd" || continue
     id="$(basename "$f" .jsonl)"
     chat_ep="$(last_chat_epoch "$f")"; [ -n "$chat_ep" ] || chat_ep="$(mtime_epoch "$f")"
     act_ep="$(last_activity_epoch "$f")"; [ -n "$act_ep" ] || act_ep="$(mtime_epoch "$f")"
     if [ "$SORT_MODE" = "activity" ]; then eff="$act_ep"; else eff="$chat_ep"; fi
     records+=("$eff	$chat_ep	$act_ep	$id	$cwd")
   done < <(find "$PROJECTS_ROOT" -type f -name '*.jsonl' -print0)
-  [ "${#records[@]}" -eq 0 ] && { echo "No Claude sessions found." >&2; exit 0; }
+  [ "${#records[@]}" -eq 0 ] && { echo "No Claude sessions found${ONLY_UNDER:+ under $ONLY_UNDER}." >&2; exit 0; }
   IFS=$'\n' records=($(printf '%s\n' "${records[@]}" | sort -t'	' -k1,1nr -k4,4)); unset IFS
   for rec in "${records[@]}"; do
     eff="${rec%%	*}"; rest="${rec#*	}"
@@ -348,12 +395,13 @@ discover_codex() {
   [ "${RESUME_INCLUDE_SUBAGENTS:-0}" = "1" ] && scan_args+=(--include-subagents)
   RESUME_SORT="$SORT_MODE" "$PYBIN" "$SESSION_HELPER" "${scan_args[@]}" > "$CODEX_SCAN_FILE" || exit 1
   while IFS= read -r -d '' chat_ep && IFS= read -r -d '' act_ep && IFS= read -r -d '' id && IFS= read -r -d '' cwd; do
+    path_under_scope "$cwd" || continue
     add_session "$chat_ep" "$act_ep" "$id" "$cwd" "$(basename "$cwd") [${id:0:8}]"
   done < "$CODEX_SCAN_FILE"
 }
 "discover_$PROVIDER"
 total="${#sel_id[@]}"
-[ "$total" -eq 0 ] && { echo "No $PROVIDER_LABEL sessions found." >&2; exit 0; }
+[ "$total" -eq 0 ] && { echo "No $PROVIDER_LABEL sessions found${ONLY_UNDER:+ under $ONLY_UNDER}." >&2; exit 0; }
 
 # Re-order/regroup sessions after the user toggles the sort basis. Checked,
 # group and +CLI choices stay attached to their sessions; if the user has not
@@ -544,7 +592,7 @@ select_tui() {
     # to the terminal width so nothing wraps/scrolls the full-screen view.
     printf '\033[H'
     if [ "$header_n" -eq 3 ]; then
-      title=" $PROVIDER_LABEL 会话 · 按日期分组"
+      title=" $PROVIDER_LABEL${ONLY_LABEL} · 按日期分组"
       printf "\033[1m%s\033[0m\033[K\n" "$(fit_text "$title" "$limit")"
       if [ "$limit" -ge 92 ]; then
         h1=" ↑↓/jk 移动 · ←折叠 →展开 · f 下翻页 b 上翻页 · [ ] 上/下一日期"
@@ -559,7 +607,7 @@ select_tui() {
       printf "\033[2m%s\033[0m\033[K\n" "$(fit_text "$h1" "$limit")"
       printf "\033[2m%s\033[0m\033[K\n" "$(fit_text "$h2" "$limit")"
     else
-      printf "\033[1m%s\033[0m\033[K\n" "$(fit_text " $PROVIDER_LABEL · s排序 ⏎确认 q退出" "$limit")"
+      printf "\033[1m%s\033[0m\033[K\n" "$(fit_text " $PROVIDER_LABEL${ONLY_LABEL} · s排序 ⏎确认 q退出" "$limit")"
     fi
     for ((r=top;r<bot;r++)); do
       item="${rows[$r]}"
@@ -723,7 +771,7 @@ select_plain() {
   print_plain() {
     local last="" i mark grp
     if [ "$SORT_MODE" = "activity" ]; then sort_name="最后活动"; else sort_name="最后聊天"; fi
-    echo; echo "==== $PROVIDER_LABEL 会话（按日期分组 · 排序: $sort_name）===="
+    echo; echo "==== $PROVIDER_LABEL${ONLY_LABEL} 会话（按日期分组 · 排序: $sort_name）===="
     for ((i=0;i<total;i++)); do
       [ "${sel_date[$i]}" != "$last" ] && { last="${sel_date[$i]}"; echo; echo "  ▼ $(day_label "$last")"; }
       [ "${sel_checked[$i]}" = "1" ] && mark="x" || mark=" "; grp="G${sel_group[$i]}"

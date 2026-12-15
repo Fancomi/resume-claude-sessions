@@ -10,6 +10,25 @@ function Get-ResumeSortMode {
     return 'chat'
 }
 
+function Get-ResumeOnlyUnder {
+    $value = $env:RESUME_ONLY_UNDER
+    if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+    try { return [IO.Path]::GetFullPath($value).TrimEnd('\', '/') }
+    catch { return $value.TrimEnd('\', '/') }
+}
+
+function Test-ResumePathUnderOnlyUnder([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($env:RESUME_ONLY_UNDER)) { return $true }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $root = Get-ResumeOnlyUnder
+    if ([string]::IsNullOrEmpty($root)) { return $true }
+    try { $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/') }
+    catch { return $false }
+    if ([string]::Equals($full, $root, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    return $full.StartsWith($root + $sep, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-ResumeEffectiveTime($Session, [string]$SortMode) {
     $chat = $null
     $activity = $null
@@ -201,6 +220,12 @@ function Show-ResumeSessionPicker {
     [System.Windows.Forms.Application]::EnableVisualStyles()
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "$Provider - 恢复会话（按日期分组）"
+    $scopeRoot = Get-ResumeOnlyUnder
+    if ($null -ne $scopeRoot) {
+        $scopeLeaf = if ($scopeRoot) { Split-Path -Path $scopeRoot -Leaf } else { $scopeRoot }
+        if (-not $scopeLeaf) { $scopeLeaf = $scopeRoot }
+        $form.Text += ' · 仅 ' + $scopeLeaf
+    }
     $form.Size = New-Object System.Drawing.Size(1120, 680)
     $form.MinimumSize = New-Object System.Drawing.Size(850, 480)
     $form.StartPosition = 'CenterScreen'

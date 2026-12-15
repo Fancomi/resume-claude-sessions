@@ -52,6 +52,7 @@ function Get-ClaudeSessionFile([System.IO.FileInfo]$File) {
             $cwd = $record.cwd
             if ($cwd -isnot [string] -or -not $cwd) { continue }
             if (-not (Test-Path -LiteralPath $cwd -PathType Container)) { return }
+            if (-not (Test-ResumePathUnderOnlyUnder $cwd)) { return }
             $name = Split-Path -Path $cwd -Leaf
             $times = Get-ClaudeTranscriptTimes $File
             $activity = if ($null -ne $times.Activity) { $times.Activity } else { $File.LastWriteTime }

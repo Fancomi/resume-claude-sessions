@@ -99,6 +99,18 @@ def effective_time(session, sort_mode):
     return session.get("last_chat", session["last_seen"])
 
 
+def path_under_scope(cwd):
+    root = os.environ.get("RESUME_ONLY_UNDER")
+    if not root:
+        return True
+    root_real = os.path.normcase(os.path.realpath(root)).rstrip(os.sep) or os.sep
+    cwd_real = os.path.normcase(os.path.realpath(cwd)).rstrip(os.sep) or os.sep
+    if cwd_real == root_real:
+        return True
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    return cwd_real.startswith(prefix)
+
+
 def read_session(path, include_subagents=False):
     try:
         with path.open(encoding="utf-8-sig", errors="replace") as stream:
@@ -126,6 +138,8 @@ def read_session(path, include_subagents=False):
                 session_id = str(uuid.UUID(str(session_id)))
                 cwd = meta.get("cwd")
                 if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+                    return None
+                if not path_under_scope(cwd):
                     return None
                 modified = path.stat().st_mtime
                 last_chat = read_last_chat_time(path)

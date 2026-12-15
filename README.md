@@ -325,6 +325,7 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 | `RESUME_PYBIN=/path/to/python` | 指定 Python（GUI、Codex 元数据读取） |
 | `RESUME_AUTO_SELECT=1` | 不弹界面，直接用默认勾选 |
 | `RESUME_SORT=chat\|activity` | 排序/日期依据：`chat`（默认，最后聊天记录时间）或 `activity`（旧口径：最后活动/文件时间）；GUI、TUI 与 Windows 选择器也可在界面里切换 |
+| `RESUME_ONLY_UNDER=<dir>` | 只显示 cwd 在该目录（含子目录，realpath 归一）下的会话；不设或留空 = 显示全部。在 idev/VSCode 终端里未显式设置时会自动读取当前窗口的工作区根目录；`RESUME_ONLY_UNDER_AUTO=0` 可关闭自动识别 |
 | `RESUME_DRY_RUN=1` | 只打印将要恢复的会话，不真正启动 |
 | `RESUME_VSCODE_FOLDER=<dir>` | 配对校验与新窗口回退使用的工作区根目录 |
 | `BRIDGE_TEST_POLL_SECONDS=<n>` | 隔离测试等待新 socket 的秒数（默认 20） |

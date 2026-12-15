@@ -67,6 +67,7 @@ function Get-CodexSessionFile([System.IO.FileInfo]$File, [switch]$IncludeSubagen
             if (-not [guid]::TryParseExact($id, 'D', [ref]$parsedId)) { break }
             $cwd = $meta.cwd
             if ($cwd -isnot [string] -or -not [System.IO.Path]::IsPathRooted($cwd) -or -not (Test-Path -LiteralPath $cwd -PathType Container)) { break }
+            if (-not (Test-ResumePathUnderOnlyUnder $cwd)) { break }
             $modified = $File.LastWriteTime
             $chat = Get-CodexTranscriptChatTime $File
             if ($null -eq $chat) { $chat = $modified }
