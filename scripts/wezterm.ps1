@@ -209,12 +209,12 @@ function Start-WezTermGuiProcess([Diagnostics.ProcessStartInfo]$StartInfo) {
     [Diagnostics.Process]::Start($StartInfo)
 }
 
-function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex')][string]$Provider) {
+function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex', 'Agy')][string]$Provider) {
     $homePath = Get-WezTermHome
     $gui = Get-CachedWezTerm $homePath
     if (-not $gui) { $gui = Get-ExistingWezTerm (Get-WezTermSettings) }
     if (-not $gui) {
-        $setup = if ($Provider -eq 'Claude') { '配置运行环境.bat -TerminalOnly' } else { '配置运行环境.bat' }
+        $setup = if ($Provider -in @('Claude', 'Agy')) { '配置运行环境.bat -TerminalOnly' } else { '配置运行环境.bat' }
         throw ('WezTerm 尚未配置，请先运行“' + $setup + '”。')
     }
     # Windows' default IME context is shared by windows on the same GUI thread.

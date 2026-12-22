@@ -1,8 +1,8 @@
 # resume-claude-sessions
 
-跨平台的 **Claude Code / Codex 会话恢复启动器**。扫描本地会话，按日期分组勾选，然后恢复（`claude --resume <id>` / `codex resume <id> --cd <目录>`）。
+跨平台的 **Claude Code / Codex / AGY (Antigravity CLI) 会话恢复启动器**。扫描本地会话，按日期分组勾选，然后恢复（`claude --resume <id>` / `codex resume <id> --cd <目录>` / `agy --resume <id>`）。
 
-两个启动器共用同一套实现（`resume-sessions.sh`）：选择界面、命令引用、打印格式、终端/窗口启动规则完全一致，只有扫描来源、恢复命令和默认启动方式不同。`resume-claude-sessions.sh` 与 `resume-codex-sessions.sh` 只是保留原文件名的薄包装。
+三个启动器共用同一套实现（`resume-sessions.sh`）：选择界面、命令引用、打印格式、终端/窗口启动规则完全一致，只有扫描来源、恢复命令和默认启动方式不同。`resume-claude-sessions.sh`、`resume-codex-sessions.sh` 与 `resume-agy-sessions.sh` 只是保留原文件名的薄包装。
 
 核心安全承诺：**永远不会重载、复用、替换或关闭你当前的编辑器窗口，也永远不会读取、复用或关闭任何已存在的终端。**
 
@@ -44,6 +44,14 @@ Codex：
 ./resume-codex-sessions.sh
 ```
 
+AGY (Antigravity CLI)：
+
+```bash
+./resume-agy-sessions.sh
+# 直接开终端/窗口：
+RESUME_FORCE_LAUNCH=auto ./resume-agy-sessions.sh
+```
+
 Codex 保留上游默认：自动识别环境并直接打开终端（同样可以用 `RESUME_FORCE_LAUNCH=print` 改成只打印）。
 
 有图形界面自动弹 GUI，无界面自动走终端复选 TUI。macOS 若要 GUI，需要一个带可用 Tk 的 python3：
@@ -73,6 +81,16 @@ Codex：首次双击 [`配置运行环境.bat`](配置运行环境.bat)，准备
 ```powershell
 powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-codex-sessions.ps1
 ```
+
+AGY：首次可运行 `配置运行环境.bat -TerminalOnly` 准备 WezTerm，然后双击 `还原AGY会话.bat`（双击时 5 秒内可选 WezTerm 或 Windows Terminal，带参数时直接透传）。也可以运行：
+
+```powershell
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-agy-sessions.ps1
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-agy-sessions.ps1 -List
+powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-agy-sessions.ps1 -AutoSelect -DryRun
+```
+
+Windows AGY 版同样无需 Python，直接读取 `~/.gemini/antigravity-cli/history.jsonl`、`conversations/*.db` 与 `annotations/*.pbtxt`，并通过 `presence/*.lock` 文件锁和进程命令行识别已打开的会话。恢复命令默认附带 `--dangerously-skip-permissions`（`RESUME_SKIP_PERMISSIONS=0` 可关闭）。
 
 Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Python。两者默认使用 WezTerm，同一正整数组号的会话在同一窗口内打开多个标签页，组号为 0 或留空时单独开窗。`+CLI` 在工作目录中额外打开一个命令行标签。已识别为打开的会话显示「已打开」且默认不勾选：Claude 读取 `~/.claude/sessions` 中仍在运行的进程记录（含编辑器扩展里启动的会话），Codex 只能从进程命令行识别通过 `resume` 打开的会话。Codex 恢复时加 `--no-daemon`，可用 `RESUME_PROXY` 显式指定代理。Codex 未配置代理时会探测本机 7890，端口不可用则保持直连。
 
@@ -117,11 +135,13 @@ RESUME_FORCE_LAUNCH=auto bash resume-claude-sessions.sh      # 会话作为独�
 |---|---|---|
 | Claude | `print` | 只把命令打到 stdout，不启动任何东西 |
 | Codex | `auto` | 按环境自动识别并真正打开终端/窗口 |
+| AGY | `print` | 只把 `agy --resume <id>` 命令打到 stdout；`RESUME_FORCE_LAUNCH=auto` 直接启动 |
 
-恢复时默认**不询问权限**（Claude / Codex、macOS / Linux / Windows 一致）：
+恢复时默认**不询问权限**（Claude / Codex / AGY、macOS / Linux / Windows 一致）：
 
 - Claude 追加 `--dangerously-skip-permissions`；
-- Codex 追加 `--dangerously-bypass-approvals-and-sandbox`。
+- Codex 追加 `--dangerously-bypass-approvals-and-sandbox`；
+- AGY 追加 `--dangerously-skip-permissions`。
 
 需要保留权限确认时设 `RESUME_SKIP_PERMISSIONS=0`：Claude 去掉上述参数，Codex 不再附加任何 bypass 参数（回到 Codex 自己的默认策略）。Windows 版读取同一个环境变量。
 
@@ -318,7 +338,7 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 
 | 变量 | 作用 |
 |---|---|
-| `RESUME_PROVIDER=claude\|codex` | 选择扫描来源；两个包装脚本会自动设置 |
+| `RESUME_PROVIDER=claude\|codex\|agy` | 选择扫描来源；各包装脚本会自动设置 |
 | `RESUME_SKIP_PERMISSIONS=0` | 关闭默认的免确认模式（默认 `1`） |
 | `RESUME_FORCE_SELECT=gui\|tui` | 强制选择界面类型 |
 | `RESUME_FORCE_LAUNCH=print\|auto\|terminal\|vscode\|tmux\|seq` | 启动方式；Claude 默认 `print`，Codex 默认 `auto` |
@@ -348,6 +368,15 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 | `RESUME_PROXY` | Windows 显式指定恢复会话使用的代理；未设置时继承环境，或探测本机 7890 |
 | `RESUME_WEZTERM_HOME` | 覆盖 Windows WezTerm 共享缓存目录，多个 clone 可共用 |
 
+### AGY
+
+| 变量 | 作用 |
+|---|---|
+| `ANTIGRAVITY_CLI_HOME` | AGY 数据目录，默认 `~/.gemini/antigravity-cli` |
+| `RESUME_AGY_HOME` | 优先于 `ANTIGRAVITY_CLI_HOME` 的数据目录覆盖 |
+| `RESUME_AGY_CMD` | 指定 `agy` 可执行文件或脚本路径 |
+| `RESUME_INCLUDE_SUBAGENTS=1` | 包含子代理会话（macOS/Linux `agy_sessions.py`） |
+
 ## 文件结构
 
 | 路径 | 说明 |
@@ -355,10 +384,13 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 | `resume-sessions.sh` | 共用引擎：扫描调度、选择界面、打印、终端/窗口/桥接启动 |
 | `resume-claude-sessions.sh` | Claude 入口（`RESUME_PROVIDER=claude` 的薄包装） |
 | `resume-codex-sessions.sh` | Codex 入口（`RESUME_PROVIDER=codex` 的薄包装） |
+| `resume-agy-sessions.sh` | AGY 入口（`RESUME_PROVIDER=agy` 的薄包装） |
 | `codex_sessions.py` | Codex rollout 元数据读取器（只读，不修改会话文件） |
+| `agy_sessions.py` | AGY 会话元数据读取器（只读 SQLite `conversation_summaries.db` + `history.jsonl` 回退） |
 | `resume-gui.py` | GUI 表格选择器（tkinter，被引擎自动调用） |
 | `resume-claude-sessions.ps1` · `还原Claude会话.bat` | Windows Claude 版（WinForms GUI） |
 | `resume-codex-sessions.ps1` · `还原Codex会话.bat` | Windows Codex 版（WinForms + WezTerm 分组标签页） |
+| `resume-agy-sessions.ps1` · `还原AGY会话.bat` | Windows AGY 版（WinForms + WezTerm/WT/conhost 分组标签页） |
 | `配置运行环境.bat` · `scripts/wezterm.ps1` | Windows 环境准备、共享缓存、下载校验和独立 WezTerm 进程启动 |
 | `config/wezterm.{json,lua}` | 官方下载来源、已验证版本记录和标签页配置 |
 | `comate-bridge/` | Comate 桥接扩展：`extension.js` 与 `lib/{identity,protocol,server}.js` |

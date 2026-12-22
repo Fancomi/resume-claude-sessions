@@ -47,6 +47,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUI_HELPER="$SCRIPT_DIR/resume-gui.py"
 SESSION_HELPER="$SCRIPT_DIR/codex_sessions.py"
+AGY_SESSION_HELPER="$SCRIPT_DIR/agy_sessions.py"
 
 # --- portable helpers --------------------------------------------------------
 shquote() {   # single-quote a string for eval/paste. The ${x//\'/…} idiom is
@@ -265,8 +266,20 @@ case "$PROVIDER" in
     [ -f "$SESSION_HELPER" ] || { echo "Session helper not found: $SESSION_HELPER" >&2; exit 1; }
     PYBIN="$(find_python)" || { echo "Python 3.8+ is required for Codex sessions (or set RESUME_PYBIN)." >&2; exit 1; }
     ;;
+  agy)
+    PROVIDER_LABEL="AGY"
+    DEFAULT_LAUNCH_MODE="print"
+    GUI_TITLE="AGY · 恢复会话（按日期分组）"
+    GUI_HINT="勾选要恢复的会话。相同的正整数分组 = 一个窗口多个标签页；组 0 = 独立窗口。+CLI 额外打开命令行。"
+    AGY_DATA_HOME="${RESUME_AGY_HOME:-${ANTIGRAVITY_CLI_HOME:-$HOME/.gemini/antigravity-cli}}"
+    [ -d "$AGY_DATA_HOME" ] || { echo "AGY data dir not found: $AGY_DATA_HOME" >&2; exit 1; }
+    AGY_DATA_HOME="$(cd "$AGY_DATA_HOME" && pwd)"
+    AGY_CMD="${RESUME_AGY_CMD:-$(command -v agy || true)}"; [ -n "$AGY_CMD" ] || AGY_CMD="agy"
+    [ -f "$AGY_SESSION_HELPER" ] || { echo "AGY session helper not found: $AGY_SESSION_HELPER" >&2; exit 1; }
+    PYBIN="$(find_python)" || { echo "Python 3.8+ is required for AGY sessions (or set RESUME_PYBIN)." >&2; exit 1; }
+    ;;
   *)
-    echo "Unknown RESUME_PROVIDER: $PROVIDER (expected claude or codex)" >&2
+    echo "Unknown RESUME_PROVIDER: $PROVIDER (expected claude, codex or agy)" >&2
     exit 2
     ;;
 esac
@@ -336,7 +349,7 @@ sel_checked=(); sel_group=(); sel_cli=()
 sel_epoch_chat=(); sel_epoch_activity=()
 sel_touched=0
 newest_date=""; group_of_date=""
-if [ "$PROVIDER" = "codex" ]; then next_group=1; else next_group=0; fi
+if [ "$PROVIDER" = "codex" ] || [ "$PROVIDER" = "agy" ]; then next_group=1; else next_group=0; fi
 group_for_date() {                          # stable integer group id per date -> sets $REPLY_GROUP
   local d="$1" pair
   for pair in $group_of_date; do
@@ -398,6 +411,18 @@ discover_codex() {
     path_under_scope "$cwd" || continue
     add_session "$chat_ep" "$act_ep" "$id" "$cwd" "$(basename "$cwd") [${id:0:8}]"
   done < "$CODEX_SCAN_FILE"
+}
+AGY_SCAN_FILE=""     # global: the EXIT trap runs after discover_agy returns
+discover_agy() {
+  local ep id cwd
+  AGY_SCAN_FILE="$(mktemp "${TMPDIR:-/tmp}/resume-agy.XXXXXX")" || exit 1
+  trap 'rm -f -- "${AGY_SCAN_FILE:-}"' EXIT
+  local scan_args=(--root "$AGY_DATA_HOME" --format nul)
+  [ "${RESUME_INCLUDE_SUBAGENTS:-0}" = "1" ] && scan_args+=(--include-subagents)
+  "$PYBIN" "$AGY_SESSION_HELPER" "${scan_args[@]}" > "$AGY_SCAN_FILE" || exit 1
+  while IFS= read -r -d '' ep && IFS= read -r -d '' id && IFS= read -r -d '' cwd; do
+    add_session "$ep" "$id" "$cwd" "$(basename "$cwd") [${id:0:8}]"
+  done < "$AGY_SCAN_FILE"
 }
 "discover_$PROVIDER"
 total="${#sel_id[@]}"
@@ -866,6 +891,9 @@ resume_cmd() {   # $1 = session index -> full command line, unquoted for output
     printf 'env CODEX_HOME=%q %q' "$CODEX_DATA_HOME" "$CODEX_CMD"
     [ "$SKIP_PERMISSIONS" = "1" ] && printf ' --dangerously-bypass-approvals-and-sandbox'
     printf ' resume %q --cd %q' "${sel_id[$1]}" "${sel_cwd[$1]}"
+  elif [ "$PROVIDER" = "agy" ]; then
+    printf '%q --resume %q' "$AGY_CMD" "${sel_id[$1]}"
+    [ "$SKIP_PERMISSIONS" = "1" ] && printf ' --dangerously-skip-permissions'
   else
     printf '%s --resume %s' "$CLAUDE_CMD" "${sel_id[$1]}"
     [ "$SKIP_PERMISSIONS" = "1" ] && printf ' --dangerously-skip-permissions'
