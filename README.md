@@ -92,7 +92,7 @@ powershell -NoProfile -STA -ExecutionPolicy Bypass -File .\resume-agy-sessions.p
 
 Windows AGY 版同样无需 Python，直接读取 `~/.gemini/antigravity-cli/history.jsonl`、`conversations/*.db` 与 `annotations/*.pbtxt`，并通过 `presence/*.lock` 文件锁和进程命令行识别已打开的会话。恢复命令默认附带 `--dangerously-skip-permissions`（`RESUME_SKIP_PERMISSIONS=0` 可关闭）。
 
-Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Python。两者默认使用 WezTerm，同一正整数组号的会话在同一窗口内打开多个标签页，组号为 0 或留空时单独开窗。`+CLI` 在工作目录中额外打开一个命令行标签。已识别为打开的会话显示「已打开」且默认不勾选：Claude 读取 `~/.claude/sessions` 中仍在运行的进程记录（含编辑器扩展里启动的会话），Codex 只能从进程命令行识别通过 `resume` 打开的会话。Codex 恢复时加 `--no-daemon`，可用 `RESUME_PROXY` 显式指定代理。Codex 未配置代理时会探测本机 7890，端口不可用则保持直连。
+Windows 版共用 PowerShell/WinForms 选择器和终端窗口逻辑，无需 Python。两者默认使用 WezTerm，同一正整数组号的会话在同一窗口内打开多个标签页，组号为 0 或留空时单独开窗。`+CLI` 在工作目录中额外打开一个命令行标签。已识别为打开的会话显示「已打开」且默认不勾选：Claude 读取 `~/.claude/sessions` 中仍在运行的进程记录（含编辑器扩展里启动的会话），Codex 只能从进程命令行识别通过 `resume` 打开的会话。Codex 恢复时加 `--no-daemon`。Claude、Codex、AGY 恢复会话时可用 `RESUME_PROXY` 显式指定代理；未设置时代理只注入恢复标签页的启动进程，终端进程本身不携带代理，未配置代理时会探测本机 7890，端口不可用则保持直连；`NO_PROXY` 自动补齐 `.baidu-int.com`、`.bcebos.com` 等内网网关域名。
 
 Windows 选择窗口会先显示，优先读取近 3 天活动的会话（按文件时间判断，较早创建、最近才重新使用的会话也在其中），再在后台加载历史会话。加载期间可以操作和打开已显示的会话，界面底部会显示扫描进度。Codex 的 `-List` 和 `-AutoSelect` 会先扫描全部会话。
 
@@ -365,7 +365,7 @@ VSIX 由 `scripts/package-comate-bridge.py` 用标准库确定性打包（固定
 | `RESUME_CODEX_HOME` | 优先于 `CODEX_HOME` 的数据目录覆盖；子进程使用同一目录 |
 | `RESUME_CODEX_CMD` | 指定 Codex 可执行文件或脚本路径 |
 | `RESUME_INCLUDE_SUBAGENTS=1` | 包含子代理会话 |
-| `RESUME_PROXY` | Windows 显式指定恢复会话使用的代理；未设置时继承环境，或探测本机 7890 |
+| `RESUME_PROXY` | Windows 显式指定恢复会话标签页使用的代理；未设置时继承环境，或探测本机 7890；只注入标签页进程，不改变终端进程环境 |
 | `RESUME_WEZTERM_HOME` | 覆盖 Windows WezTerm 共享缓存目录，多个 clone 可共用 |
 
 ### AGY

@@ -195,7 +195,7 @@ function Invoke-WezTermDownload {
         body += "$script:reportFault=" + ps_literal(fault) + "\n"
         body += f"$script:failOn={fail_on}\n"
         body += r"""
-foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID')) {
+foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')) {
     [Environment]::SetEnvironmentVariable($name, 'stale-parent-value', 'Process')
 }
 function Get-CachedWezTerm { return 'C:\fake terminal\wezterm-gui.exe' }
@@ -205,7 +205,7 @@ function Start-WezTermGuiProcess {
     $planPath = $StartInfo.EnvironmentVariables['RESUME_WEZTERM_PLAN']
     $plan = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $inherited = @{}
-    foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID')) {
+    foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')) {
         $inherited[$name] = $StartInfo.EnvironmentVariables[$name]
     }
     $script:launches.Add(@{
@@ -284,6 +284,30 @@ ConvertTo-Json -InputObject @{launches=@($script:launches.ToArray()); last_run=$
         self.assertEqual(len(result["launches"]), 2)
         self.assertEqual(len(result["last_run"]["windows"]), 1)
         self.assertEqual(result["last_run"]["windows"][0]["group"], "1")
+
+    def test_proxy_environment_is_injected_into_tab_prelude_without_mutating_process(self):
+        result = self.run_ps(
+            "$env:HTTP_PROXY = $null\n"
+            "$env:HTTPS_PROXY = $null\n"
+            "$env:ALL_PROXY = $null\n"
+            "$env:RESUME_PROXY = 'http://127.0.0.1:17890'\n"
+            "$env:NO_PROXY = 'localhost,127.0.0.1'\n"
+            "$prelude = New-ResumeTabPrelude 'C:\\work'\n"
+            "ConvertTo-Json -Compress -InputObject @{\n"
+            "    prelude=$prelude; http=$env:HTTP_PROXY; https=$env:HTTPS_PROXY\n"
+            "    all=$env:ALL_PROXY; no=$env:NO_PROXY\n"
+            "}"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertIn("$env:HTTP_PROXY = 'http://127.0.0.1:17890';", record["prelude"])
+        self.assertIn("$env:HTTPS_PROXY = 'http://127.0.0.1:17890';", record["prelude"])
+        self.assertIn("$env:ALL_PROXY = 'http://127.0.0.1:17890';", record["prelude"])
+        self.assertIn("$env:NO_PROXY = 'localhost,127.0.0.1,::1,.baidu-int.com,.bcebos.com';", record["prelude"])
+        self.assertIsNone(record["http"])
+        self.assertIsNone(record["https"])
+        self.assertIsNone(record["all"])
+        self.assertEqual(record["no"], "localhost,127.0.0.1")
 
     def test_setup_entry_and_powershell_scripts_keep_windows_encoding(self):
         paths = [ROOT / "resume-codex-sessions.ps1", ROOT / "scripts/wezterm.ps1"]

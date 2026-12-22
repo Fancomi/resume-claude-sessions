@@ -142,7 +142,6 @@ function Show-CodexSessionPicker([object[]]$Sessions, [hashtable]$RunningIds = @
 }
 
 function Invoke-CodexResume {
-    Set-ResumeProxyEnvironment
     $sessionHome = $DataHome
     if (-not $sessionHome) { $sessionHome = $env:RESUME_CODEX_HOME }
     if (-not $sessionHome) { $sessionHome = $env:CODEX_HOME }

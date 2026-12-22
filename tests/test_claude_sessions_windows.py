@@ -61,6 +61,24 @@ class WindowsClaudeSessionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.strip().splitlines()[-1])
 
+    def test_claude_tab_command_carries_proxy_environment_without_mutating_process(self):
+        result = self.run_powershell(
+            "$env:HTTP_PROXY = $null\n"
+            "$env:HTTPS_PROXY = $null\n"
+            "$env:ALL_PROXY = $null\n"
+            "$env:RESUME_PROXY = 'http://127.0.0.1:17890'\n"
+            "$env:NO_PROXY = 'localhost,127.0.0.1'\n"
+            "$session = [pscustomobject]@{ Id='" + LIVE + "'; Cwd='C:\\fixture work' }\n"
+            "$encoded = New-ClaudeTabCommand -Session $session -Command 'claude.cmd'\n"
+            "$decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))\n"
+            "ConvertTo-Json -Compress -InputObject @{ command=$decoded; http=$env:HTTP_PROXY; no=$env:NO_PROXY }\n"
+        )
+        self.assertIn("$env:HTTP_PROXY = 'http://127.0.0.1:17890';", result["command"])
+        self.assertIn("$env:NO_PROXY = 'localhost,127.0.0.1,::1,.baidu-int.com,.bcebos.com';", result["command"])
+        self.assertIn("& 'claude.cmd' --resume '" + LIVE + "'", result["command"])
+        self.assertIsNone(result["http"])
+        self.assertEqual(result["no"], "localhost,127.0.0.1")
+
     def test_only_live_session_records_count_as_running(self):
         ids = self.run_powershell(
             "function Get-CimInstance { }\n"

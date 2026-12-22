@@ -99,6 +99,8 @@ ConvertTo-Json -InputObject @{ launches=@($script:launches.ToArray()); groups=@(
         for command in commands:
             self.assertIn("$env:CODEX_HOME = 'C:\\fixture-codex-home'", command)
             self.assertIn("http://127.0.0.1:17890", command)
+            self.assertIn(".baidu-int.com", command)
+            self.assertIn(".bcebos.com", command)
         self.assertIn("Set-Location -LiteralPath 'C:\\test space''s'", commands[0])
 
     def test_default_opens_grouped_wezterm_tabs_with_cli(self):

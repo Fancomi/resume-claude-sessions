@@ -34,15 +34,30 @@ function Test-ResumeProxyPort {
     finally { $client.Dispose() }
 }
 
-function Set-ResumeProxyEnvironment {
+function Get-ResumeProxyEnvironment {
+    $names = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')
+    $environment = [ordered]@{}
+    foreach ($name in $names) { $environment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     $selected = $env:RESUME_PROXY
-    if (-not $selected -and -not $env:HTTPS_PROXY -and -not $env:HTTP_PROXY -and -not $env:ALL_PROXY -and (Test-ResumeProxyPort)) {
+    if (-not $selected -and -not $environment['HTTPS_PROXY'] -and -not $environment['HTTP_PROXY'] -and -not $environment['ALL_PROXY'] -and (Test-ResumeProxyPort)) {
         $selected = 'http://127.0.0.1:7890'
     }
     if ($selected) {
-        $env:HTTP_PROXY = $env:HTTPS_PROXY = $env:ALL_PROXY = $selected
+        $environment['HTTP_PROXY'] = $selected
+        $environment['HTTPS_PROXY'] = $selected
+        $environment['ALL_PROXY'] = $selected
     }
-    if (-not $env:NO_PROXY) { $env:NO_PROXY = 'localhost,127.0.0.1,::1' }
+    # Intranet model gateways must bypass the local proxy or Claude Code resets mid-stream.
+    $bypass = @('localhost', '127.0.0.1', '::1', '.baidu-int.com', '.bcebos.com')
+    $entries = @()
+    if ($environment['NO_PROXY']) {
+        $entries = @($environment['NO_PROXY'] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    }
+    foreach ($item in $bypass) {
+        if ($entries -notcontains $item) { $entries += $item }
+    }
+    $environment['NO_PROXY'] = $entries -join ','
+    return $environment
 }
 
 function Get-WezTermDownloadRoutes([string]$DownloadProxy, [switch]$Direct) {
@@ -233,7 +248,7 @@ function Start-ResumeWezTerm($Groups, [ValidateSet('Claude', 'Codex', 'Agy')][st
         $info.FileName = $gui
         $info.UseShellExecute = $false
         $info.Arguments = '--config-file "' + $config + '" start --always-new-process --class Resume' + $Provider + 'WezTerm'
-        foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID')) { $info.EnvironmentVariables.Remove($name) }
+        foreach ($name in @('WEZTERM_PANE','WEZTERM_UNIX_SOCKET','WEZTERM_CONFIG_FILE','WT_SESSION','WT_PROFILE_ID','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')) { $info.EnvironmentVariables.Remove($name) }
         $info.EnvironmentVariables['RESUME_WEZTERM_PLAN'] = $planPath
         $launches += [pscustomobject]@{ Group=$group; Report=$reportPath; Process=(Start-WezTermGuiProcess -StartInfo $info) }
     }
@@ -275,8 +290,10 @@ function ConvertTo-ResumeLiteral([string]$Value) { "'" + $Value.Replace("'", "''
 function New-ResumeTabPrelude([string]$WorkingDirectory) {
     $script = ''
     # Existing Windows Terminal processes can supply stale environment variables.
+    # Proxy settings belong only to the resumed tab process, never to the terminal itself.
+    $proxyEnvironment = Get-ResumeProxyEnvironment
     foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')) {
-        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        $value = $proxyEnvironment[$name]
         $literal = if ($null -eq $value) { '$null' } else { ConvertTo-ResumeLiteral $value }
         $script += '$env:' + $name + ' = ' + $literal + '; '
     }
