@@ -23,7 +23,21 @@ config.initial_cols = 112
 config.initial_rows = 30
 config.default_prog = { 'powershell.exe', '-NoProfile' }
 config.window_close_confirmation = 'AlwaysPrompt'
+
+local function rename_tab(window, _, line)
+  if line and line:find('%S') then
+    window:active_tab():set_title(line)
+  end
+end
+
 config.keys = {
+  {
+    key = 'F2', mods = 'CTRL',
+    action = wezterm.action.PromptInputLine {
+      description = '当前标签页的新名称（Enter 确认，Esc 取消）',
+      action = wezterm.action_callback(rename_tab),
+    },
+  },
   { key = 'Tab', mods = 'CTRL', action = wezterm.action.ActivateTabRelative(1) },
   { key = 'Tab', mods = 'CTRL|SHIFT', action = wezterm.action.ActivateTabRelative(-1) },
 }

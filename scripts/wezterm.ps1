@@ -361,6 +361,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         Write-Host ('WezTerm 已就绪：' + $gui)
         Write-Host ('共享缓存：' + $homePath)
+        Write-Host '本项目的 WezTerm 窗口中，按 Ctrl+F2 重命名当前标签页，Enter 确认，Esc 取消。'
         if ($TerminalOnly) { return }
         $candidates = if ($env:RESUME_CODEX_CMD) { @($env:RESUME_CODEX_CMD) } else { @('codex.exe','codex.cmd','codex.ps1','codex') }
         $codex = Get-Command $candidates -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1

@@ -98,6 +98,8 @@ Windows 选择窗口会先显示，优先读取近 3 天活动的会话（按文
 
 列表按日期分组，组内按时间倒序排列，最近的排在最上面。默认排序依据是**最后一次聊天记录时间**（Claude 取 `user`/`assistant` 消息记录，Codex 取 `response_item` 的 `user`/`assistant` 消息，均忽略打开/挂机产生的 queue-operation、api-request、progress、cost-state 等记账记录），日期分组和各入口（macOS/Linux 的 TUI、GUI、print、Windows WinForms 选择器）完全统一。选择界面里可以通过「按最后聊天时间排序」复选框（TUI 按 `s`）切换回旧口径「最后活动」（Claude 为最后一条带 `timestamp` 的任意记录，无则文件修改时间；Codex 为 rollout 文件修改时间），也可以用 `RESUME_SORT=chat|activity` 固定默认值。
 
+**重命名 WezTerm 标签页**　在本项目打开的窗口中，切到目标标签页，按 `Ctrl+F2` 输入新名称，按 `Enter` 确认或 `Esc` 取消。空白输入保留原名。改名只对当前标签页有效，重新恢复会话时仍使用启动器生成的名称。已打开的窗口通常会自动加载配置，也可以按 `Ctrl+Shift+R` 手动重载。
+
 每个 WezTerm 窗口单独启动一个 GUI 进程，窗口内的同组标签页仍然放在一起。Windows 默认会让同一 GUI 线程的多个窗口共享输入法上下文，分开进程可避免左右并排窗口相互覆盖候选框位置。旧启动器已经打开的窗口需保存工作后关闭，再双击对应的恢复入口。手动把标签页移到新窗口仍可能共用原进程。[Windows 输入法上下文文档](https://learn.microsoft.com/en-us/windows/win32/intl/input-context)
 
 WezTerm 是首次下载的外部依赖：仓库只保存安装脚本和配置，clone 不携带二进制。已验证的包下载约 **70.9 MB**、解压约 **201.8 MB**；共享缓存默认在 `%LOCALAPPDATA%\resume-claude-sessions\wezterm`，多个 clone 复用同一份安装。启动器也能识别 PATH 上足够新的 WezTerm。下载和安装由环境配置入口完成；恢复入口只使用已准备的终端，缺少时提示先配置，不自动下载或更新；完整的 SHA-256 缓存校验在配置入口和 `-CheckOnly` 时进行，恢复时只检查文件存在。
